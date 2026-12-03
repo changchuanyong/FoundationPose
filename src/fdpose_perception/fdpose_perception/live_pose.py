@@ -1,4 +1,4 @@
-"""Desktop CLI: track a configured part with D415 or Gemini RGB-D via FoundationPose."""
+"""Desktop CLI: track a configured part with Orbbec Gemini RGB-D via FoundationPose."""
 
 import argparse
 from contextlib import ExitStack

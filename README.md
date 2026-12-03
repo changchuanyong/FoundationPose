@@ -8,7 +8,7 @@
 
 ```mermaid
 flowchart LR
-  cam["RGB-D 相机<br/>Gemini / D415"] --> align["深度对齐到彩色"]
+  cam["Orbbec Gemini<br/>RGB-D"] --> align["深度对齐到彩色"]
   align --> det["YOLO11 TensorRT 检测<br/>或 ROI-SAM2"]
   det --> seg["SAM2.1 掩膜"]
   seg --> reg["首帧注册<br/>默认 3 轮精化"]
