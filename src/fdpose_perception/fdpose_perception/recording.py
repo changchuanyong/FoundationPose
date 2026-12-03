@@ -9,11 +9,19 @@ import numpy as np
 
 
 class Recorder:
-    def __init__(self, output, K, cad_from_target, publish=None):
+    def __init__(self, output, K, cad_from_target, publish=None,
+                 orientation_mode="raw", publish_axis=None):
         self.output = Path(output)
         self.K = K
         self.cad_from_target = cad_from_target
         self.publish = publish
+        self.publish_axis = publish_axis
+        self.orientation_mode = orientation_mode
+        self.display_target_pose = None
+        self.axis_stabilizer = None
+        if orientation_mode == "axis-stable":
+            from fdpose_perception.axis_stable import AxialGaugeStabilizer
+            self.axis_stabilizer = AxialGaugeStabilizer()
         self.stream = None
         self.times = deque(maxlen=600)
         self.translations = deque(maxlen=600)
@@ -43,10 +51,20 @@ class Recorder:
         record = {"frame": frame, "device_time_ms": device_ms, "stage": stage,
                   "elapsed_ms": elapsed_ms, "validation": validation,
                   "change_from_confirmed": change, "T_camera_target_m": target_pose.tolist()}
+        self.display_target_pose = target_pose.copy()
+        if self.axis_stabilizer is not None:
+            self.display_target_pose = self.axis_stabilizer.update(target_pose,reset=stage=="register")
+            record.update({"T_camera_target_axis_stable_m":self.display_target_pose.tolist(),
+                           "tube_axis_camera":self.display_target_pose[:3,2].tolist(),
+                           "axial_angle_observed":False,
+                           "axis_stable_reference_reset":stage=="register",
+                           "orientation_mode":"axis-stable"})
         self.stream.write(json.dumps(record, allow_nan=False) + "\n")
         self.stream.flush()
         if self.publish is not None:
             self.publish(target_pose)
+        if self.publish_axis is not None:
+            self.publish_axis(self.display_target_pose)
         return target_pose
 
     def save_drift(self, before, after, rejected_pose, recovery_pose, rejected_validation,

@@ -20,8 +20,20 @@ log/
 *.mp4
 data/
 
+# Spark 独立 YOLO 工具的本地环境与输出
+yolo_standalone/.venv/
+yolo_standalone/outputs/
+yolo_standalone/validation_images/
+yolo_standalone/examples/
+
+# TensorRT / ONNX 运行时二进制：在目标 GPU 上重建，不入库
+*.engine
+*.onnx
+
+# pipe YOLO 引擎旁的构建元数据；正式记录在 yolo_standalone/models/best_fp16.json
+weights/pipe_yolo/models/*.json
+
 # 系统垃圾
 .DS_Store
 Thumbs.db
 desktop.ini
-

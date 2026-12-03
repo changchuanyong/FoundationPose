@@ -1,0 +1,12 @@
+{
+  "description": "dn110mm-U030 管件；原始 SOLIDWORKS 米制导出。",
+  "detector": "yolo",
+  "weights": "weights/pipe_yolo/models/best_fp16.engine",
+  "engine_sha256": "689d8d21c8ba06c3ec084a934ecbabe7e28318ba549cb5ecf029619b8e640f96",
+  "class_id": 7,
+  "class_name": "dn110mm-U030",
+  "mesh": "config/mesh/cad/dn110mm-U030.PLY",
+  "mesh_units": "mm",
+  "geometry": "config/geometry/cad_dn110_u030_center_mm.json",
+  "notes": "目标原点取包围盒中心，轴向保持 CAD 轴向；axis-stable 的 Z 轴是否为真实管轴需按零件确认。"
+}

@@ -1,0 +1,21 @@
+{
+  "source_onnx": "/home/zentek/robot_stack/apps/yolo11_spark_deploy/models/best_fp32.onnx",
+  "onnx_sha256": "aebcdbf5dc948c65348d4d0817bc134cee82b426f6342e935e88b9aade5a0af4",
+  "engine_sha256": "689d8d21c8ba06c3ec084a934ecbabe7e28318ba549cb5ecf029619b8e640f96",
+  "tensorrt": "10.13.3.9.post1",
+  "precision_policy": "fp16",
+  "io_precision": "FP32",
+  "input": [
+    1,
+    3,
+    640,
+    640
+  ],
+  "output": [
+    1,
+    12,
+    8400
+  ],
+  "build_seconds": 14.346284130999265,
+  "target": "NVIDIA GB10 Spark aarch64; rebuild for different GPU or TensorRT version"
+}

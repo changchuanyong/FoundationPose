@@ -1,26 +1,16 @@
-<div align="center">
+# fdpose：DN110 管件 6D 位姿估计与跟踪（Spark GB10）
 
-# fdpose
+**流水线：** Gemini 335L 对齐 RGB-D → YOLO11 TensorRT FP16 检测（`dn110mm-U031` 类别 4、`dn110mm-U030` 类别 7）→ SAM2 掩膜 → FoundationPose 首帧注册、逐帧跟踪与周期复核。默认零件 `dn110_u031`，通过 `--part` 可切换到 `dn110_u030` 或原充电座 `charger_socket`；不依赖 YOLO 时可用 `--detector roi-sam2` 手动框选 ROI 后由 SAM2 分割。另附可独立运行的 YOLO 检测工具（识别全部八类，不输出 6D 位姿）。
 
-**Jetson 上的零件 6D 位姿估计与跟踪，支持 RGB-D 输入、桌面预览和 ROS 2 位姿发布**
+> **范围：** 只做视觉估计，不启动机械臂控制器、不发送运动指令。绝对 6D 精度尚未独立验证；`axis-stable` 只稳定管轴参考系，绕轴滚转不可观测。
 
-![python](https://img.shields.io/badge/python-3.10%20%7C%203.12-blue)
-![ros2](https://img.shields.io/badge/ROS%202-Humble%20%7C%20Jazzy-22314e)
-![cuda](https://img.shields.io/badge/CUDA-12.6%20%7C%2013.2-76b900)
-
-[ROS 2 启动](src/fdpose_bringup/README.md) · [上游 FoundationPose](https://github.com/NVlabs/FoundationPose)
-
-</div>
-
-**fdpose** 把 [FoundationPose](https://github.com/NVlabs/FoundationPose)（CVPR 2024）接到真实相机上：给定零件 CAD 模型，**YOLO 检测 + SAM2.1** 生成掩膜，首帧注册后逐帧跟踪，并周期复核投影、检测框与模型表面深度；失配时先从最后确认位姿恢复，失败再重新检测注册。相机支持 **RealSense D415** 与 **Orbbec Gemini 336L / 335L**，桌面预览与无头 ROS 2 节点共用同一套 `PosePipeline`。
-
-> **范围**：只做视觉估计，不启动机械臂控制器、不发送运动指令。绝对 6D 精度尚未独立验证。
+部署目标是 NVIDIA GB10 Spark（aarch64、CUDA 13.0、TensorRT 10.13、ROS 2 Jazzy）。Jetson AGX Orin 的 Conda 部署链保留在 `scripts/jetson_setup.sh` 与 `config/runtime-jetson.txt`，见文末“Jetson（可选）”。
 
 ```mermaid
 flowchart LR
-  cam["RGB-D 相机<br/>D415 / Gemini"] --> align["深度对齐到彩色"]
-  align --> det["YOLO 检测"]
-  det --> seg["SAM2.1 掩膜<br/>或 YOLO-seg"]
+  cam["RGB-D 相机<br/>Gemini / D415"] --> align["深度对齐到彩色"]
+  align --> det["YOLO11 TensorRT 检测<br/>或 ROI-SAM2"]
+  det --> seg["SAM2.1 掩膜"]
   seg --> reg["首帧注册<br/>默认 3 轮精化"]
   reg --> track["逐帧跟踪<br/>每帧精化 2 轮"]
   track --> check{"周期复核<br/>投影 / 检测框 / 表面深度"}
@@ -30,199 +20,177 @@ flowchart LR
   recover -- 失败 --> det
 ```
 
-## 安装
-
-需要 Jetson AGX Orin（aarch64）和 Miniforge。部署脚本按 `/etc/nv_tegra_release` 选择依赖，在 `~/miniforge3/envs/fdpose` 创建独立 Conda 环境。若已有不匹配的环境，请用 `CONDA_ENV` 指定新路径，并用 `FDPOSE_PYTHON` 指向其中的 Python；脚本不会原地升级旧环境的 Python。
-
-| 系统 | CUDA | Conda Python | ROS 2（ROS 模式） |
-| --- | --- | --- | --- |
-| L4T R39 / Ubuntu 24.04 | 13.2 | 3.12 | Jazzy |
-| L4T R36 / Ubuntu 22.04 | 12.6 | 3.10 | Humble |
-
-在仓库根目录执行以下命令。`jetson_setup.sh all` 检出并修补 FoundationPose、准备 Conda 环境并编译扩展。
-
-```bash
-bash scripts/jetson_setup.sh all
-```
-
-如果使用 Gemini 或通过 ROS 2 launch 启动位姿节点，先按 [上游版本清单](config/upstream.json) 将 Orbbec 驱动放到 `third_party/OrbbecSDK_ROS2`，再按下方命令构建工作区。仅用 D415 桌面脚本可跳过 ROS 2 构建。
-
-```bash
-source /opt/ros/jazzy/setup.bash  # R36 改为 /opt/ros/humble/setup.bash
-export FDPOSE_ROOT="$PWD"
-colcon build --symlink-install --base-paths src third_party/OrbbecSDK_ROS2 --packages-up-to fdpose_bringup
-source install/local_setup.bash
-```
-
-<details>
-<summary><b>运行前必须就位的资产</b></summary>
-
-`weights/` 下的 YOLO 和 SAM2.1 权重通过 Git LFS 分发。Jetson 首次部署时安装 Git LFS，并在仓库根目录下载权重：
-
-```bash
-sudo apt install git-lfs
-git lfs install --local
-git lfs pull
-```
-
-后续部署更新时，运行 `git pull --ff-only && git lfs pull`，成功后再启动。若权重仍是 Git LFS 指针，程序会在加载模型前报出文件路径和恢复命令。
+## 目录
 
 | 路径 | 内容 |
 | --- | --- |
-| `weights/best.pt` | 默认是 YOLO 检测权重。使用 `--mask-backend yolo-seg` 时传入 YOLO 分割权重 |
-| `weights/sam2.1_hiera_small.pt` | SAM2.1 检查点（`--mask-backend sam2` 时必需） |
-| `third_party/FoundationPose/weights/` | 另行准备 FoundationPose 上游模型权重并保持原目录结构 |
-| `third_party/sam2` | 固定版本的 SAM2 源码，使用默认的 SAM2 掩膜后端时需要 |
-| `third_party/OrbbecSDK_ROS2` | Orbbec ROS 2 驱动 v1.5.21（含 aarch64 SDK 库），构建上述 ROS 2 工作区时需要 |
+| `src/fdpose_perception/` | RGB-D 同步及断流恢复、YOLO/TensorRT 与 ROI-SAM2 检测、SAM2、FoundationPose 跟踪及日志 |
+| `src/fdpose_bringup/` | 可选 ROS 2 launch 入口 |
+| `scripts/` | Spark 启动、相机自检、合成 RGB-D 自检、断流恢复测试 |
+| `config/parts/` | 零件配置：网格、几何、权重、类别 ID 与类别名 |
+| `config/mesh/`、`config/geometry/` | 米制网格、原始 CAD 网格与网格→目标变换 |
+| `yolo_standalone/` | 独立 YOLO RGB-D 检测、ONNX/TensorRT 后端、TensorRT 构建与对拍 |
+| `patches/` | FoundationPose 平台适配补丁及上游许可证 |
 
-部署脚本从固定提交构建 PyTorch3D 和 nvdiffrast。上游提交见 [config/upstream.json](config/upstream.json)，FoundationPose 补丁见 [patches/README.md](patches/README.md)，依赖约束见 [config/runtime-jetson.txt](config/runtime-jetson.txt)。启动脚本默认使用 Conda 环境，也可用 `FDPOSE_PYTHON` 覆盖解释器。两处易踩的坑：`opencv-python-headless` 必须 5.x（4.14 在 `draw_xyz_axis` 的 `tipLength=0` 上断言失败）；`warp-lang` 固定 1.9.1（1.19.0 自带 CUDA 13.4，会判 Orin 驱动不足而退回 CPU）。
+## 1. 部署（Spark）
 
-</details>
+复用原 Spark 的 Python/CUDA 环境与 ROS 2 Jazzy Orbbec 驱动。默认解释器为 `~/robot_stack/envs/fdpose-spark/bin/python`，可用 `FDPOSE_PYTHON` 覆盖。驱动若非系统安装，保留原部署的 `.runtime/orbbec-jazzy-setup.bash` 和对应 overlay，或先 source 可用的驱动工作区。
 
-## 快速开始
+**运行前必须就位的资产：**
 
-### 桌面预览
+- `third_party/FoundationPose`：按 `config/upstream.json` 固定提交检出，并按编号应用 `patches/*.patch`。
+- `third_party/sam2`：固定提交源码，通过 `sys.path` 使用，不 pip 安装。
+- `weights/sam2.1_hiera_small.pt`：通过 Git LFS 分发，`git lfs pull` 后确认不是指针文件。
+- `weights/pipe_yolo/models/best_fp16.engine`：目标机 TensorRT 引擎，不入库。原 Spark 部署可直接沿用；换 GPU 或 TensorRT 版本后需重建（`yolo_standalone/build_tensorrt.py`），并在零件配置里更新 `engine_sha256`。若目标机没有 TensorRT Python 绑定，先运行 `bash scripts/setup_pipe_tensorrt.sh <含 tensorrt 的 site-packages>` 建 `.runtime/pipe-tensorrt` 符号链接（`.runtime/` 不入库，换机需重建）。
+- `weights/pipe_yolo/classes.txt`：八类类别表，必须与引擎输出一致。
+- `config/mesh/DN110_U031_detail_foundationpose_m.ply`：U031 高精度 detail 网格（米制，Z 为管轴），随仓库分发。
+- `config/mesh/cad/`：8 个零件的原始 SOLIDWORKS 米制导出（`dn50mm-U031`、`dn50mm-U014`、`dn50mm-U010`、`dn75x50mm-U004`、`dn110mm-U031`、`dn110mm-U009`、`dn110mm-U033`、`dn110mm-U030`），保持 CAD 轴向。
+- `weights/best.pt`：原充电座零件的 ultralytics 权重，仅在 `charger_socket` 零件下使用。
 
-**Gemini 336L / 335L** —— 桌面终端，一条命令拉起相机驱动 + 位姿程序，默认原生 1280×720@30：
+## 2. 快速开始（Spark 桌面）
 
 ```bash
-bash scripts/run_330s.sh
+bash scripts/run_330s.sh --camera-test          # 读取 10 对 RGB-D，不加载模型
+bash scripts/run_330s.sh                       # 有 DISPLAY 时打开预览
+bash scripts/run_330s.sh --headless --frames 120 # 跟踪 120 帧后正常退出
 ```
 
-**RealSense D415** —— 桌面终端，默认 640×480@30：
+默认序列号 `CP2C5630002S`、640×480@30 FPS，可用 `ORBBEC_SERIAL`、`ORBBEC_WIDTH`、`ORBBEC_HEIGHT` 覆盖。按 Q / Esc 或 Ctrl+C 退出；如原后台预览在运行，先执行 `bash scripts/stop_pipe_preview.sh`。不要与独立 YOLO 同时占用相机。
+
+D415 直连取流（无需相机驱动）：
 
 ```bash
 bash scripts/run_d415.sh
 ```
 
-让目标完整入镜（`Aim at the target` 表示未检测到，`Target clipped` 表示目标贴边），按 **Q** 或 **Esc** 退出。Gemini 脚本默认使用序列号 `CPCD7530009J`，可用 `ORBBEC_SERIAL` 覆盖。D415 脚本默认使用 `349222063070`，可追加 `--serial` 参数覆盖。两个脚本默认将位姿写入文件，追加 `--ros-pose-topic /fdpose/pose` 可启用 ROS 2 发布。D415 桌面脚本启用发布时，先在当前终端加载 ROS 2 环境。
+## 3. 零件切换
 
-### 无头运行（SSH 或无显示器）
+零件配置在 `config/parts/`，`--part` 默认 `dn110_u031`。配置字段：
 
-每个终端都先进入仓库根目录，再加载环境：
+| 字段 | 说明 |
+| --- | --- |
+| `detector` | `yolo` 或 `roi-sam2` |
+| `weights` | `.engine` 走 TensorRT 检测；`.pt` 走 ultralytics |
+| `class_id` / `class_name` | YOLO 类别 ID 与期望类别名，TensorRT 检测器会校验两者一致 |
+| `mesh` / `mesh_units` | 网格路径与单位（`m` 或 `mm`） |
+| `geometry` | 网格→目标的 4×4 变换 JSON |
+
+显式传入 `--mesh`、`--geometry`、`--weights`、`--class-id`、`--detector`、`--mesh-units` 时覆盖零件配置。
+
+| 零件 | 类别 | 网格 | 状态 |
+| --- | --- | --- | --- |
+| `dn110_u031` | 4 | `config/mesh/DN110_U031_detail_foundationpose_m.ply`（detail，257152 顶点，Z 管轴） | 默认；网格与几何已入库，引擎需在目标机就位 |
+| `dn110_u031_cad` | 4 | `config/mesh/cad/dn110mm-U031.PLY`（原始 CAD） | 可选；CAD 坐标系，Z 轴是否为管轴未验证 |
+| `dn110_u030` | 7 | `config/mesh/cad/dn110mm-U030.PLY` | 可用；原始 CAD 导出，米制 |
+| `dn110_u009` | 5 | `config/mesh/cad/dn110mm-U009.PLY` | 可用；原始 CAD 导出，米制 |
+| `dn110_u033` | 6 | `config/mesh/cad/dn110mm-U033.PLY` | 可用；原始 CAD 导出，米制 |
+| `dn50_u031` | 0 | `config/mesh/cad/dn50mm-U031.PLY` | 可用；原始 CAD 导出，米制 |
+| `dn50_u014` | 1 | `config/mesh/cad/dn50mm-U014.PLY` | 可用；原始 CAD 导出，米制 |
+| `dn50_u010` | 2 | `config/mesh/cad/dn50mm-U010.PLY` | 可用；原始 CAD 导出，米制 |
+| `dn75x50_u004` | 3 | `config/mesh/cad/dn75x50mm-U004.PLY` | 可用；原始 CAD 导出，米制 |
+| `charger_socket` | 0 | `config/mesh/socket_mod.PLY` | 可用；原充电座网格、几何与 `weights/best.pt` |
+
+`dn110_u031` 的 detail 网格 Z 轴为管轴。`config/mesh/cad/` 下 8 个原始 CAD 网格保持 CAD 轴向，几何 JSON 由包围盒中心与 CAD 轴向生成（`validated: false`）；`axis-stable` 稳定的是 CAD Z 轴，是否为真实管轴需按零件确认，绝对位姿精度未独立测量。
+
+Spark 启动脚本用 `FDPOSE_PART` 切换零件，例如 `FDPOSE_PART=dn110_u030 bash scripts/run_330s.sh`；也可直接追加 `--part dn110_u030`。
+
+## 4. ROS 2 launch（可选）
 
 ```bash
-source /opt/ros/jazzy/setup.bash  # R36 改为 /opt/ros/humble/setup.bash
+source /opt/ros/jazzy/setup.bash
+colcon build --symlink-install --base-paths src --packages-up-to fdpose_bringup
 source install/local_setup.bash
-export FDPOSE_ROOT="$PWD"
+export ROS_DOMAIN_ID=117
+ros2 launch fdpose_bringup fdpose_live.launch.py \
+  serial:=CP2C5630002S part:=dn110_u031 orientation_mode:=axis-stable frames:=0 \
+  output:="artifacts/gemini-ros-$(date +%Y%m%d-%H%M%S)"
+ros2 topic echo /fdpose_dn110/pose --once
 ```
 
-**Gemini** 在第一个终端启动驱动。将 `serial_number` 替换成实际设备的序列号：
+launch 不启动相机驱动，需先在另一终端启动 Orbbec 驱动（参数见 `scripts/run_330s.sh`）。`camera` 选 `orbbec-ros`（默认）或 `d415`；`part` 选零件配置；`orientation_mode:=axis-stable` 输出稳定管轴参考系，但绕轴滚转不可观测。
 
-```bash
-export ROS_DOMAIN_ID=117 ROS_LOCALHOST_ONLY=1
-ros2 launch orbbec_camera gemini_330_series.launch.py \
-  camera_name:=gemini serial_number:=CPCD7530009J \
-  color_width:=1280 color_height:=720 color_fps:=30 \
-  depth_width:=1280 depth_height:=720 depth_fps:=30 \
-  depth_registration:=true align_mode:=SW enable_frame_sync:=true \
-  frame_aggregate_mode:=full_frame enable_depth_scale:=true \
-  publish_tf:=false trigger_out_enabled:=false
-```
+## 5. CLI 参数
 
-驱动启动后，在第二个终端使用相同的 ROS 域和相机序列号启动位姿节点：
-
-```bash
-export ROS_DOMAIN_ID=117 ROS_LOCALHOST_ONLY=1
-ros2 launch fdpose_bringup fdpose_live.launch.py serial:=CPCD7530009J frames:=0 \
-  output:="artifacts/gemini-node-$(date +%Y%m%d-%H%M%S)"
-```
-
-**D415** 直连取流，可直接启动位姿节点。将 `serial` 替换成实际设备的序列号：
-
-```bash
-ros2 launch fdpose_bringup fdpose_live.launch.py camera:=d415 serial:=349222063070 frames:=0 \
-  output:="artifacts/d415-node-$(date +%Y%m%d-%H%M%S)"
-```
-
-在另一个终端用 `ros2 topic echo /fdpose/pose --once` 查看一条位姿消息。先加载上面的 ROS 环境，使用与位姿节点相同的 ROS 域设置。
-
-## 用法
-
-### ROS 2 启动
-
-唯一 launch 是 `fdpose_live.launch.py`，运行桌面 CLI 但不加 `--show`，因此默认无头。`camera` 选 `orbbec-ros`（默认，需先启动 Orbbec 驱动）或 `d415`（直连，无需驱动）。
-
-公共参数：`serial`、`output`（必填）、`camera`、`project_root`、`python`、`mesh`、`geometry`、`weights`、`pose_topic`、`camera_namespace`、`frames`（`0` 为持续运行）。全部参数用 `--show-args` 查看，话题与坐标系约定见 [fdpose_bringup](src/fdpose_bringup/README.md)。
-
-`/fdpose/pose` 发布 `geometry_msgs/msg/PoseStamped`，等价于 JSON 里的 `T_camera_target_m`：平移单位米，四元数 x/y/z/w。Gemini 用彩色光学坐标系与采集时间戳，D415 用 `camera_color_optical_frame` 与主机读帧时刻。**丢失期间停止发布**，订阅端应检查时间戳判断数据是否过期。
-
-### CLI 参数
-
-入口 [live_pose.py](src/fdpose_perception/fdpose_perception/live_pose.py)，两个启动脚本都是它的薄封装，可直接追加参数：
-
-```bash
-bash scripts/run_d415.sh --stream-width 1280 --stream-height 720
-bash scripts/run_330s.sh --mask-backend yolo-seg --weights weights/seg.pt
-```
-
-<details>
-<summary><b>全部 CLI 参数</b></summary>
+入口 `src/fdpose_perception/fdpose_perception/live_pose.py`，启动脚本都是它的薄封装。
 
 | 参数 | 默认 | 说明 |
 | --- | --- | --- |
-| `--mesh` / `--geometry` / `--weights` / `--serial` / `--output` | 必填 | 网格、网格→目标变换 JSON、YOLO 权重、相机序列号、输出目录（须不存在） |
+| `--part` | `dn110_u031` | `config/parts/` 下的零件配置 |
+| `--mesh` / `--geometry` / `--mesh-units` / `--weights` / `--detector` / `--class-id` | 取零件配置 | 覆盖零件配置 |
+| `--serial` / `--output` | 必填 | 相机序列号、输出目录（须不存在） |
 | `--camera` | `d415` | `d415` 或 `orbbec-ros` |
 | `--camera-namespace` | `/gemini` | Orbbec 话题命名空间 |
+| `--detector` | 零件配置 | `yolo` 或 `roi-sam2` |
+| `--target-roi` | 无 | `roi-sam2` 的归一化框；无头模式必填，`--show` 时可交互框选 |
 | `--mask-backend` | `sam2` | `sam2` 或 `yolo-seg` |
-| `--foundationpose` | `third_party/FoundationPose` | FoundationPose 源码目录 |
-| `--sam2-checkpoint` | `weights/sam2.1_hiera_small.pt` | `sam2` 后端使用的检查点 |
-| `--class-id` / `--mesh-units` | `0` / `mm` | 目标类别 ID、网格单位 |
-| `--frames` | `60` | 初始化后跟踪帧数，`0` 为持续运行 |
+| `--sam2-checkpoint` | `weights/sam2.1_hiera_small.pt` | SAM2 检查点 |
+| `--orientation-mode` | `raw` | `axis-stable` 增加稳定轴向参考；滚转不可观测 |
+| `--ros-pose-topic` / `--ros-axis-pose-topic` | 关 | 发布原始位姿 / axis-stable 位姿，须为绝对话题名 |
+| `--frames` | `60` | 注册后跟踪帧数，`0` 为持续运行 |
+| `--init-width` / `--est-refine-iter` | `640` / `3` | 注册降采样宽度、注册精化轮数 |
 | `--stream-width` / `--stream-height` | `640` / `480` | D415 取流分辨率 |
-| `--init-width` | `640` | 注册时 RGB / 深度 / 掩膜的降采样宽度 |
-| `--est-refine-iter` | `3` | 注册精化轮数，上游官方默认 5 |
 | `--show` | 关 | 桌面预览，需要 `DISPLAY` |
-| `--ros-pose-topic` | 关 | 传入绝对话题名即开启 `PoseStamped` 输出 |
 
-`--foundationpose` 和 `--sam2-checkpoint` 的默认路径相对于 `FDPOSE_ROOT`。直接运行 CLI 时，若未设置该变量，则以源码所在的仓库根目录为准。
+`--weights` 和 `--sam2-checkpoint` 的默认路径相对 `FDPOSE_ROOT`；直接运行 CLI 时若未设置该变量，则以源码仓库根目录为准。权重是 Git LFS 指针时，加载前会报出恢复命令。
 
-预览是单窗口。Gemini 走独立进程显示推理源帧，字幕带状态、源帧号与 ROS 时间戳，队列容量 1，丢帧不阻塞推理；D415 走进程内 tkinter，状态显示在窗口标题。`summary.json` 中 `preview_fps` 是画面刷新速度（仅 Gemini 有），`tracking_fps` 是位姿输出速度。
+## 6. 输出
 
-</details>
-
-## 输出
-
-桌面脚本默认将 D415 输出写入 `artifacts/d415-live-*`，Gemini 输出写入 `artifacts/gemini-330s-*/poses/`。Gemini 桌面脚本的驱动日志位于同次运行目录的 `camera.log`。ROS 2 launch 将结果写入 `output` 指定的目录。
+桌面脚本将结果写入 `artifacts/gemini-*/` 或 `artifacts/d415-live-*`；ROS 2 launch 写入 `output` 指定目录。
 
 | 文件 | 内容 |
 | --- | --- |
-| `poses.jsonl` | 每输出帧的 `T_camera_target_m`，平移单位米 |
+| `poses.jsonl` | 每帧 `T_camera_target_m`，平移单位米；`axis-stable` 时另含 `T_camera_target_axis_stable_m` 与 `tube_axis_camera` |
 | `initial_mask.jpg` | 首次通过注册检查的掩膜叠加图 |
 | `first_pose.jpg`、`last_pose.jpg` | 首尾位姿叠加图 |
-| `summary.json` | 注册耗时、跟踪帧率、延迟分位数、复核 / 恢复 / 重置次数 |
+| `summary.json` | 零件、类别、检测器、注册耗时、跟踪帧率、延迟分位数、复核/恢复/重置次数、RGB-D 超时次数 |
 | `drift/<帧号>/` | 复核失配现场：前后 RGB-D、内参、候选与恢复位姿、验证指标 |
+| `target_roi.json` | `roi-sam2` 模式使用的归一化 ROI |
 
-失配现场可离线回放，默认在原生分辨率与 640 像素宽度下分别跟踪、复核并计时：
+失配现场可离线回放，默认在 640 与 320 像素宽度下分别跟踪、复核并计时：
 
 ```bash
-python src/fdpose_perception/fdpose_perception/replay_drift.py <漂移目录> --output <结果.json>
+python src/fdpose_perception/fdpose_perception/replay_drift.py <漂移目录> \
+  --part dn110_u031 --target-roi X0 Y0 X1 Y1 --output <结果.json>
 ```
 
-<details>
-<summary><b>目录结构</b></summary>
+**相机断流恢复：** Gemini 短时 RGB-D 超时进入等待并显示提示，恢复后重置位姿并重新注册；持续超过 60 秒报错。`summary.json` 的 `rgbd_timeout_events` 记录等待次数。
 
-```text
-src/
-  fdpose_perception/          ROS 2 感知包
-    fdpose_perception/        Python 实现
-      live_pose.py            实时位姿入口
-      replay_drift.py         离线漂移回放入口
-      camera.py               RGB-D 接口、D415 取流与相机校正
-      orbbec_ros.py           Orbbec ROS 2 RGB-D 同步取流
-      tracking.py             位姿流程、投影几何与跟踪复核
-      recording.py            位姿、漂移和 JSON 写入
-      preview.py              桌面预览
-      adapters/               检测、FoundationPose 与 ROS 2 发布适配
-  fdpose_bringup/             ROS 2 launch 组合启动
-scripts/                      Jetson 部署 · 桌面启动入口
-config/                       运行时约束、上游版本、几何配置、mesh/ 零件网格
-patches/                      上游适配补丁
+## 7. 独立 YOLO（`yolo_standalone/`）
+
+独立工具识别全部八类，不输出 6D 位姿；优先 TensorRT，引擎不存在才选 ONNX。
+
+```bash
+cd yolo_standalone
+bash setup.sh                            # 首次使用，创建本目录自己的 .venv
+bash run.sh --list-cameras
+bash run.sh --no-web                     # 优先 TensorRT；引擎不存在才选 ONNX
+bash run.sh --model models/best_fp32.onnx --image /path/to/image.jpg --no-web
 ```
 
-`third_party/` 按固定版本清单部署，运行输出写入 `artifacts/`，两者都不入库。lint 只查语法级错误：`ruff check .`。
+TensorRT 依赖与重建步骤见 [TensorRT 使用说明](yolo_standalone/TensorRT使用说明.md)。引擎与 ONNX 文件被 `.gitignore` 忽略，需在目标机生成。
 
-</details>
+## 8. 自检脚本
+
+| 脚本 | 用途 |
+| --- | --- |
+| `scripts/smoke_gemini_ros.py` | 用与实时相同的相机适配器读取 10 对对齐 RGB-D，不加载模型 |
+| `scripts/smoke_pipe.py` | 合成 RGB-D 验证网格、SAM2、FoundationPose CUDA、注册与跟踪，不证明真实相机精度 |
+| `scripts/test_rgbd_recovery.py` | 真实相机集成测试，注入一次 RGB-D 超时验证恢复 |
+| `scripts/stop_pipe_preview.sh` | 停止原后台预览服务 |
+
+## 9. Jetson（可选，保留）
+
+Jetson AGX Orin 的 Conda 部署链仍可用：
+
+```bash
+bash scripts/jetson_setup.sh all
+```
+
+脚本按 `/etc/nv_tegra_release` 选择 L4T R36 / R39 依赖，在 `~/miniforge3/envs/fdpose` 创建独立 Conda 环境；依赖约束见 `config/runtime-jetson.txt`。当前 Spark 部署不需要这一步。Jetson 上还需链接系统 TensorRT 绑定（`bash scripts/setup_pipe_tensorrt.sh /usr/lib/python3/dist-packages`），并在 Orin 上重建引擎。
+
+## 10. Git 说明
+
+源码、配置、类别表、米制 PLY 可纳入版本管理；`third_party/`、`.runtime/`、`artifacts/`、`.cache/`、TensorRT 引擎、ONNX、独立 YOLO 的虚拟环境与输出默认忽略。权重与 U031 米制网格通过 Git LFS 分发，克隆后执行 `git lfs pull`。FoundationPose 平台补丁附带上游许可证。
 
 ## 许可与引用
 

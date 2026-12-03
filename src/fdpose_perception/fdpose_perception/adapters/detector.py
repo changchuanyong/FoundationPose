@@ -29,7 +29,14 @@ def select_target(result, image_shape, class_id, confidence, *, require_mask):
 
 
 class TargetDetector:
-    def __init__(self, weights: Path, backend: str, class_id: int):
+    def __init__(self, weights: Path, backend: str, class_id: int, class_name: str | None = None):
+        self.pipe_engine = None
+        if weights.suffix.lower() == ".engine":
+            if backend != "sam2":
+                raise ValueError("Pipe TensorRT detector provides boxes; use --mask-backend sam2")
+            from .pipe_yolo import PipeYoloDetector
+            self.pipe_engine = PipeYoloDetector(weights, class_id, class_name)
+            return
         from ultralytics import YOLO
 
         self.model = YOLO(str(weights))
@@ -41,7 +48,13 @@ class TargetDetector:
             raise ValueError(f"Class ID {class_id} is not in the model: {self.model.names}")
         self.class_id = class_id
 
+    def set_reference_box(self, box):
+        if self.pipe_engine is not None:
+            self.pipe_engine.set_reference_box(box)
+
     def predict(self, bgr, confidence=0.50):
+        if self.pipe_engine is not None:
+            return self.pipe_engine.predict(bgr, confidence)
         options = {"imgsz": 640, "retina_masks": True} if self.require_mask else {}
         result = self.model.predict(bgr, classes=[self.class_id], conf=confidence,
                                     device=0, verbose=False, **options)[0]

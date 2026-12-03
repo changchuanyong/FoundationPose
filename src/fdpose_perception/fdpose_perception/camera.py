@@ -8,6 +8,10 @@ import cv2
 import numpy as np
 
 
+class RGBDTimeout(RuntimeError):
+    """No fresh synchronized RGB-D frame; consumers may wait and reinitialize."""
+
+
 @dataclass
 class RGBDStream:
     """K in RGB pixels; read_frame returns RGB8, aligned depth in meters, frame counter, timestamp ms."""

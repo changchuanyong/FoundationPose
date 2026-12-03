@@ -8,9 +8,9 @@ from launch.actions import DeclareLaunchArgument, ExecuteProcess
 from launch.substitutions import LaunchConfiguration, PathJoinSubstitution
 
 
-DEFAULT_ROOT = os.environ.get("FDPOSE_ROOT", str(Path.home() / "fdonpose-git"))
+DEFAULT_ROOT = os.environ.get("FDPOSE_ROOT", str(Path.home() / "robot_stack/sources/fdpose_dn110"))
 DEFAULT_PYTHON = os.environ.get(
-    "FDPOSE_PYTHON", str(Path.home() / "miniforge3/envs/fdpose/bin/python"))
+    "FDPOSE_PYTHON", str(Path.home() / "robot_stack/envs/fdpose-spark/bin/python"))
 
 
 def generate_launch_description():
@@ -19,9 +19,8 @@ def generate_launch_description():
     flags = ["--camera", LaunchConfiguration("camera"),
              "--camera-namespace", LaunchConfiguration("camera_namespace"),
              "--serial", LaunchConfiguration("serial"),
-             "--mesh", LaunchConfiguration("mesh"),
-             "--geometry", LaunchConfiguration("geometry"),
-             "--weights", LaunchConfiguration("weights"),
+             "--part", LaunchConfiguration("part"),
+             "--orientation-mode", LaunchConfiguration("orientation_mode"),
              "--output", LaunchConfiguration("output"),
              "--ros-pose-topic", LaunchConfiguration("pose_topic"),
              "--frames", LaunchConfiguration("frames")]
@@ -30,11 +29,11 @@ def generate_launch_description():
         DeclareLaunchArgument("python", default_value=DEFAULT_PYTHON),
         DeclareLaunchArgument("camera_namespace", default_value="/gemini"),
         DeclareLaunchArgument("serial"),
-        DeclareLaunchArgument("mesh", default_value="config/mesh/socket_mod.PLY"),
-        DeclareLaunchArgument("geometry", default_value="config/geometry/socket_openings_ply.json"),
-        DeclareLaunchArgument("weights", default_value="weights/best.pt"),
+        DeclareLaunchArgument("part", default_value="dn110_u031"),
+        DeclareLaunchArgument("orientation_mode", default_value="raw",
+                              description="axis-stable for pipe axes; roll is unobserved"),
         DeclareLaunchArgument("output"),
-        DeclareLaunchArgument("pose_topic", default_value="/fdpose/pose"),
+        DeclareLaunchArgument("pose_topic", default_value="/fdpose_dn110/pose"),
         DeclareLaunchArgument("frames", default_value="60"),
         DeclareLaunchArgument("camera", default_value="orbbec-ros"),
         ExecuteProcess(cmd=[LaunchConfiguration("python"), "-u", entry] + flags,

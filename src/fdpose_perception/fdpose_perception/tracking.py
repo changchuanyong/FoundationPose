@@ -101,6 +101,12 @@ class TrackingSession:
         self.confirmed_frame = rgb, depth, number, timestamp, pose.copy()
         self._confirmed_state = self.estimator.pose_last.clone()
 
+    def reset_after_stream_gap(self):
+        self.estimator.pose_last = None
+        self.confirmed_frame = None
+        self._confirmed_state = None
+        self._register_at = 0.0
+
     def tracking_lost(self, now):
         self.estimator.pose_last = None
         self._register_at = now + 3.0
@@ -132,7 +138,16 @@ class PosePipeline:
         while time.monotonic() < deadline:
             started = time.perf_counter()
             rgb, depth, number, timestamp = ui.read_frame()
+            if getattr(ui, "consume_stream_gap", lambda: False)():
+                self.session.reset_after_stream_gap()
+                ui.emit({"event":"tracking_reset_after_camera_gap"})
             bgr = cv2.cvtColor(rgb, cv2.COLOR_RGB2BGR)
+            if hasattr(self.detector, "set_reference_box"):
+                reference = None
+                if (self.session.confirmed_frame is not None
+                        and self.session.seek_action(time.monotonic()) == "recover"):
+                    reference = projected_box(self.K, self.corners, self.session.confirmed_frame[4])
+                self.detector.set_reference_box(reference)
             detection = self.detector.predict(bgr)
             if detection is None or not box_in_view(detection[0], bgr.shape):
                 status = "Aim at the target" if detection is None else "Target clipped | Move it fully into view"
@@ -225,12 +240,17 @@ class PosePipeline:
                     recorder.init_ms = elapsed
                     cv2.imwrite(str(recorder.output / "initial_mask.jpg"), mask_overlay)
                     cv2.imwrite(str(recorder.output / "first_pose.jpg"), image)
-                if not ui.present(image, "Tracking | Q or Esc to quit"):
+                if not ui.present(image, "Tracking dn110mm-U031 | Q or Esc to quit"):
                     break
                 next_check_at = 0.0
                 while not frames or recorder.tracked_poses < frames:
                     started = time.perf_counter()
                     rgb, depth, new_number, timestamp = ui.read_frame()
+                    if getattr(ui, "consume_stream_gap", lambda: False)():
+                        self.session.reset_after_stream_gap()
+                        recorder.resets += 1
+                        ui.emit({"event":"tracking_reset_after_camera_gap"})
+                        break
                     if new_number <= number:
                         raise RuntimeError("Camera frame number did not advance")
                     number = new_number
@@ -243,6 +263,8 @@ class PosePipeline:
                     sudden_change = (translation_change > MAX_REVIEW_TRANSLATION_M
                                      or rotation_change > MAX_REVIEW_ROTATION_DEG)
                     if projection is None or sudden_change or started >= next_check_at:
+                        if hasattr(self.detector, "set_reference_box"):
+                            self.detector.set_reference_box(projection)
                         detection = self.detector.predict(bgr)
                         detection_box = detection[0] if detection and box_in_view(detection[0], bgr.shape) else None
                         validation = self.validate(pose, detection_box, depth)
@@ -287,7 +309,7 @@ class PosePipeline:
                     last_overlay = bgr, pose, target_pose
                     if ui.interactive:
                         image = ui.draw(bgr, pose, target_pose)
-                        ui.present(image, "Tracking | Q or Esc to quit")
+                        ui.present(image, "Tracking dn110mm-U031 | Q or Esc to quit")
                     recorder.duration += time.perf_counter() - started
                     if ui.closed():
                         break
@@ -330,7 +352,9 @@ def box_iou(a, b):
 def validate_pose(corners, pose, detection_box, measured_depth, K, render_depth,
                   align_depth, minimum_iou=0.35):
     overlap = box_iou(projected_box(K, corners, pose), detection_box)
-    result = {"accepted": False, "alignment_iou": overlap}
+    result = {"accepted": False, "alignment_iou": overlap,
+              "detection_missing": detection_box is None,
+              "projection_valid": projected_box(K, corners, pose) is not None}
     if detection_box is None or overlap < minimum_iou:
         return result
     rendered_depth = render_depth(K, measured_depth)

@@ -1,12 +1,14 @@
 """Subscribe to one Gemini 335L/336L running the Orbbec ROS 2 driver."""
 
 from contextlib import ExitStack, contextmanager
+from collections import deque
+import threading
 import time
 
 import cv2
 import numpy as np
 
-from fdpose_perception.camera import RGBDStream, rectify_maps
+from fdpose_perception.camera import RGBDStream, RGBDTimeout, rectify_maps
 
 
 # The Orbbec ROS driver multiplies raw depth by the device ValueScale before
@@ -64,26 +66,48 @@ def decode_pair(color, depth, rectify=None):
 
 
 class PairBuffer:
-    """Keep the latest color/depth messages, never reuse frames or pair stale timestamps."""
+    """Bounded timestamp queues tolerate interleaved ROS callback delivery.
+
+    Keep the newest valid pair; never reuse a timestamp or relax the 15 ms gate.
+    All methods are called with the source condition lock held.
+    """
 
     def __init__(self):
-        self.images = {}
+        self.images = {kind: deque(maxlen=12) for kind in ("color", "depth")}
         self.infos = {}
         self.last_stamps = (0, 0)
+        self.received = {"color": 0, "depth": 0}
+
+    def push_image(self, kind, message):
+        self.images[kind].append(message)
+        self.received[kind] += 1
 
     def pop(self):
-        if len(self.images) != 2 or len(self.infos) != 2:
+        if len(self.infos) != 2:
             return None
-        color, depth = self.images['color'], self.images['depth']
-        stamps = stamp_ns(color), stamp_ns(depth)
-        if abs(stamps[0] - stamps[1]) > MAX_PAIR_DELTA_NS:
-            del self.images['color' if stamps[0] < stamps[1] else 'depth']
+        candidates = []
+        for color in self.images["color"]:
+            cs = stamp_ns(color)
+            if cs <= self.last_stamps[0]:
+                continue
+            for depth in self.images["depth"]:
+                ds = stamp_ns(depth)
+                if ds > self.last_stamps[1] and abs(cs-ds) <= MAX_PAIR_DELTA_NS:
+                    candidates.append((cs, ds, color, depth))
+        if not candidates:
             return None
-        self.images.clear()
-        if any(current <= last for current, last in zip(stamps, self.last_stamps)):
-            return None
-        self.last_stamps = stamps
-        return color, depth, self.infos['color'], self.infos['depth']
+        cs, ds, color, depth = max(candidates, key=lambda row: (min(row[:2]), -abs(row[0]-row[1])))
+        self.last_stamps = cs, ds
+        for kind, stamp in zip(("color", "depth"), self.last_stamps):
+            self.images[kind] = deque((msg for msg in self.images[kind] if stamp_ns(msg)>stamp),maxlen=12)
+        return color, depth, self.infos["color"], self.infos["depth"]
+
+    def diagnostics(self):
+        return {"received":dict(self.received),
+                "queued":{kind:len(queue) for kind,queue in self.images.items()},
+                "last_pair_stamps":list(self.last_stamps),
+                "latest_stamps":{kind:stamp_ns(queue[-1]) if queue else None
+                                  for kind,queue in self.images.items()}}
 
 
 class OrbbecRosSource:
@@ -112,15 +136,24 @@ class OrbbecRosSource:
 
         self._executor = executor
         self._buffer = PairBuffer()
-        qos = QoSProfile(depth=1, reliability=ReliabilityPolicy.BEST_EFFORT)
+        self._condition = threading.Condition()
+        self._stop = threading.Event()
+        self._spin_error = None
+        qos = QoSProfile(depth=5, reliability=ReliabilityPolicy.BEST_EFFORT)
         for kind in ('color', 'depth'):
             path = f'{namespace}/{kind}'
             node.create_subscription(Image, path + '/image_raw',
-                                     lambda msg, key=kind: self._buffer.images.__setitem__(key, msg), qos)
+                                     lambda msg, key=kind: self._receive_image(key, msg), qos)
             node.create_subscription(CameraInfo, path + '/camera_info',
-                                     lambda msg, key=kind: self._buffer.infos.__setitem__(key, msg), qos)
+                                     lambda msg, key=kind: self._receive_info(key, msg), qos)
 
-        first = self._next_pair()
+        self._thread = threading.Thread(target=self._spin, name="orbbec-rgbd", daemon=True)
+        self._thread.start()
+        try:
+            first = self._next_pair(timeout=15.0)
+        except BaseException:
+            self.close()
+            raise
         K, distortion = aligned_calibration(*first)
         w, h = first[0].width, first[0].height
         frame_id = first[0].header.frame_id
@@ -138,14 +171,41 @@ class OrbbecRosSource:
                          "camera_namespace": namespace}
         self.ros_stamp_ns = lambda: self._buffer.last_stamps[0]
 
-    def _next_pair(self):
-        deadline = time.monotonic() + 4.0
-        while time.monotonic() < deadline:
-            self._executor.spin_once(timeout_sec=0.1)
-            pair = self._buffer.pop()
-            if pair is not None:
-                return pair
-        raise RuntimeError('No synchronized RGB-D pair with CameraInfo within 4 s')
+    def _receive_image(self, kind, message):
+        with self._condition:
+            self._buffer.push_image(kind, message)
+            self._condition.notify_all()
+
+    def _receive_info(self, kind, message):
+        with self._condition:
+            self._buffer.infos[kind] = message
+            self._condition.notify_all()
+
+    def _spin(self):
+        try:
+            while not self._stop.is_set():
+                self._executor.spin_once(timeout_sec=0.1)
+        except Exception as exc:
+            with self._condition:
+                self._spin_error = exc
+                self._condition.notify_all()
+
+    def close(self):
+        self._stop.set()
+        self._thread.join(timeout=2.0)
+
+    def _next_pair(self, timeout=4.0):
+        deadline = time.monotonic() + timeout
+        with self._condition:
+            while time.monotonic() < deadline:
+                if self._spin_error is not None:
+                    raise RuntimeError("Orbbec ROS receiver failed") from self._spin_error
+                pair = self._buffer.pop()
+                if pair is not None:
+                    return pair
+                self._condition.wait(timeout=min(.1,max(0,deadline-time.monotonic())))
+            diagnostics = self._buffer.diagnostics()
+        raise RGBDTimeout(f"No synchronized RGB-D pair within {timeout:g} s: {diagnostics}")
 
     def read_frame(self):
         pair = self._first if self._first is not None else self._next_pair()
@@ -179,4 +239,5 @@ def open_orbbec_ros(serial, namespace='/gemini'):
         executor.add_node(node)
         stack.callback(executor.shutdown)
         source = OrbbecRosSource(node, executor, serial, namespace)
+        stack.callback(source.close)
         yield RGBDStream(source.K, source.metadata, source.read_frame, source.ros_stamp_ns)

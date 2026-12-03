@@ -16,7 +16,7 @@ REPO="${REPO:-$PROJECT_ROOT/third_party/FoundationPose}"
 CONDA_EXE="${CONDA_EXE:-$HOME/miniforge3/bin/conda}"
 CONDA_ENV="${CONDA_ENV:-$HOME/miniforge3/envs/fdpose}"
 WORK="${WORK:-$PROJECT_ROOT/.runtime/jetson-setup}"
-PATCH="${PATCH:-$PROJECT_ROOT/patches/0001-platform-compat.patch}"
+PATCH_DIR="${PATCH_DIR:-$PROJECT_ROOT/patches}"
 REQ="${REQ:-$PROJECT_ROOT/config/runtime-jetson.txt}"
 # 与 config/upstream.json 的 foundationpose.commit 一致；stage_repo 不依赖 Python。
 COMMIT="a1b694b83e633c2cb6115b9063d940a687759392"
@@ -64,7 +64,8 @@ if [ -n "$PROXY" ]; then
 fi
 
 stage_repo() {
-  [ -f "$PATCH" ] || die "patch not found: $PATCH"
+  local patches=("$PATCH_DIR"/*.patch)
+  [ -e "${patches[0]}" ] || die "patches not found: $PATCH_DIR"
   if [ ! -d "$REPO/.git" ]; then
     log "cloning NVlabs/FoundationPose into $REPO"
     git clone https://github.com/NVlabs/FoundationPose.git "$REPO"
@@ -75,13 +76,16 @@ stage_repo() {
     git -C "$REPO" checkout --force "$COMMIT"
   fi
   [ "$(git -C "$REPO" rev-parse HEAD)" = "$COMMIT" ] || die "HEAD is not $COMMIT"
-  if ! git -C "$REPO" apply --reverse --check "$PATCH" >/dev/null 2>&1; then
-    git -C "$REPO" apply "$PATCH" || die "patch failed to apply"
-  fi
+  local patch
+  for patch in "${patches[@]}"; do
+    if ! git -C "$REPO" apply --reverse --check "$patch" >/dev/null 2>&1; then
+      git -C "$REPO" apply "$patch" || die "patch failed to apply: $patch"
+    fi
+  done
   local changed
   changed="$(git -C "$REPO" diff --name-only | wc -l)"
   [ "$changed" -eq 5 ] || die "expected 5 patched files, got $changed"
-  log "repo ready: $(git -C "$REPO" rev-parse --short HEAD) + patch (5 files)"
+  log "repo ready: $(git -C "$REPO" rev-parse --short HEAD) + patches (5 files)"
 }
 
 install_r36_torch() {

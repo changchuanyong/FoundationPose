@@ -1,0 +1,3 @@
+# Spark aarch64 CUDA 13.0, tested on GB10
+cuda-toolkit[cudart]==13.0.2
+tensorrt-cu13==10.13.3.9.post1

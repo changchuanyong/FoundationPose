@@ -1,0 +1,11 @@
+{
+  "description": "EV 充电座（原 fdpose 目标），保留为可切换零件以复用现有权重和网格。",
+  "detector": "yolo",
+  "weights": "weights/best.pt",
+  "class_id": 0,
+  "class_name": null,
+  "mesh": "config/mesh/socket_mod.PLY",
+  "mesh_units": "mm",
+  "geometry": "config/geometry/socket_openings_ply.json",
+  "notes": "ultralytics YOLO 权重配合 SAM2 掩膜；class_name 为空表示不校验类别名。"
+}
