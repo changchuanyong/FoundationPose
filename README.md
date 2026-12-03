@@ -1,6 +1,6 @@
 # fdpose：DN110 管件 6D 位姿估计与跟踪（Spark GB10）
 
-**流水线：** Gemini 335L 对齐 RGB-D → YOLO11 TensorRT FP16 检测（`dn110mm-U031` 类别 4、`dn110mm-U030` 类别 7）→ SAM2 掩膜 → FoundationPose 首帧注册、逐帧跟踪与周期复核。默认零件 `dn110_u031`，通过 `--part` 可切换到 `dn110_u030` 或原充电座 `charger_socket`；不依赖 YOLO 时可用 `--detector roi-sam2` 手动框选 ROI 后由 SAM2 分割。另附可独立运行的 YOLO 检测工具（识别全部八类，不输出 6D 位姿）。
+**流水线：** Orbbec Gemini 335L 对齐 RGB-D → YOLO11 TensorRT FP16 检测（8 类管件，`dn110mm-U031` 类别 4、`dn110mm-U030` 类别 7）→ SAM2 掩膜 → FoundationPose 首帧注册、逐帧跟踪与周期复核。默认零件 `dn110_u031`，通过 `--part` 可切换其余 8 类管件；不依赖 YOLO 时可用 `--detector roi-sam2` 手动框选 ROI 后由 SAM2 分割。另附可独立运行的 YOLO 检测工具（识别全部八类，不输出 6D 位姿）。
 
 > **范围：** 只做视觉估计，不启动机械臂控制器、不发送运动指令。绝对 6D 精度尚未独立验证；`axis-stable` 只稳定管轴参考系，绕轴滚转不可观测。
 
@@ -45,7 +45,6 @@ flowchart LR
 - `weights/pipe_yolo/classes.txt`：八类类别表，必须与引擎输出一致。
 - `config/mesh/DN110_U031_detail_foundationpose_m.ply`：U031 高精度 detail 网格（米制，Z 为管轴），随仓库分发。
 - `config/mesh/cad/`：8 个零件的原始 SOLIDWORKS 米制导出（`dn50mm-U031`、`dn50mm-U014`、`dn50mm-U010`、`dn75x50mm-U004`、`dn110mm-U031`、`dn110mm-U009`、`dn110mm-U033`、`dn110mm-U030`），保持 CAD 轴向。
-- `weights/best.pt`：原充电座零件的 ultralytics 权重，仅在 `charger_socket` 零件下使用。
 
 ## 2. 快速开始（Spark 桌面）
 
@@ -57,12 +56,6 @@ bash scripts/run_330s.sh --headless --frames 120 # 跟踪 120 帧后正常退出
 
 默认序列号 `CP2C5630002S`、640×480@30 FPS，可用 `ORBBEC_SERIAL`、`ORBBEC_WIDTH`、`ORBBEC_HEIGHT` 覆盖。按 Q / Esc 或 Ctrl+C 退出；如原后台预览在运行，先执行 `bash scripts/stop_pipe_preview.sh`。不要与独立 YOLO 同时占用相机。
 
-D415 直连取流（无需相机驱动）：
-
-```bash
-bash scripts/run_d415.sh
-```
-
 ## 3. 零件切换
 
 零件配置在 `config/parts/`，`--part` 默认 `dn110_u031`。配置字段：
@@ -70,7 +63,7 @@ bash scripts/run_d415.sh
 | 字段 | 说明 |
 | --- | --- |
 | `detector` | `yolo` 或 `roi-sam2` |
-| `weights` | `.engine` 走 TensorRT 检测；`.pt` 走 ultralytics |
+| `weights` | `.engine` 走 TensorRT 检测（8 类管件） |
 | `class_id` / `class_name` | YOLO 类别 ID 与期望类别名，TensorRT 检测器会校验两者一致 |
 | `mesh` / `mesh_units` | 网格路径与单位（`m` 或 `mm`） |
 | `geometry` | 网格→目标的 4×4 变换 JSON |
@@ -88,7 +81,6 @@ bash scripts/run_d415.sh
 | `dn50_u014` | 1 | `config/mesh/cad/dn50mm-U014.PLY` | 可用；原始 CAD 导出，米制 |
 | `dn50_u010` | 2 | `config/mesh/cad/dn50mm-U010.PLY` | 可用；原始 CAD 导出，米制 |
 | `dn75x50_u004` | 3 | `config/mesh/cad/dn75x50mm-U004.PLY` | 可用；原始 CAD 导出，米制 |
-| `charger_socket` | 0 | `config/mesh/socket_mod.PLY` | 可用；原充电座网格、几何与 `weights/best.pt` |
 
 `dn110_u031` 的 detail 网格 Z 轴为管轴。`config/mesh/cad/` 下 8 个原始 CAD 网格保持 CAD 轴向，几何 JSON 由包围盒中心与 CAD 轴向生成（`validated: false`）；`axis-stable` 稳定的是 CAD Z 轴，是否为真实管轴需按零件确认，绝对位姿精度未独立测量。
 
@@ -107,7 +99,7 @@ ros2 launch fdpose_bringup fdpose_live.launch.py \
 ros2 topic echo /fdpose_dn110/pose --once
 ```
 
-launch 不启动相机驱动，需先在另一终端启动 Orbbec 驱动（参数见 `scripts/run_330s.sh`）。`camera` 选 `orbbec-ros`（默认）或 `d415`；`part` 选零件配置；`orientation_mode:=axis-stable` 输出稳定管轴参考系，但绕轴滚转不可观测。
+launch 不启动相机驱动，需先在另一终端启动 Orbbec 驱动（参数见 `scripts/run_330s.sh`）。`part` 选零件配置；`orientation_mode:=axis-stable` 输出稳定管轴参考系，但绕轴滚转不可观测。
 
 ## 5. CLI 参数
 
@@ -118,24 +110,21 @@ launch 不启动相机驱动，需先在另一终端启动 Orbbec 驱动（参�
 | `--part` | `dn110_u031` | `config/parts/` 下的零件配置 |
 | `--mesh` / `--geometry` / `--mesh-units` / `--weights` / `--detector` / `--class-id` | 取零件配置 | 覆盖零件配置 |
 | `--serial` / `--output` | 必填 | 相机序列号、输出目录（须不存在） |
-| `--camera` | `d415` | `d415` 或 `orbbec-ros` |
 | `--camera-namespace` | `/gemini` | Orbbec 话题命名空间 |
 | `--detector` | 零件配置 | `yolo` 或 `roi-sam2` |
 | `--target-roi` | 无 | `roi-sam2` 的归一化框；无头模式必填，`--show` 时可交互框选 |
-| `--mask-backend` | `sam2` | `sam2` 或 `yolo-seg` |
 | `--sam2-checkpoint` | `weights/sam2.1_hiera_small.pt` | SAM2 检查点 |
 | `--orientation-mode` | `raw` | `axis-stable` 增加稳定轴向参考；滚转不可观测 |
 | `--ros-pose-topic` / `--ros-axis-pose-topic` | 关 | 发布原始位姿 / axis-stable 位姿，须为绝对话题名 |
 | `--frames` | `60` | 注册后跟踪帧数，`0` 为持续运行 |
 | `--init-width` / `--est-refine-iter` | `640` / `3` | 注册降采样宽度、注册精化轮数 |
-| `--stream-width` / `--stream-height` | `640` / `480` | D415 取流分辨率 |
 | `--show` | 关 | 桌面预览，需要 `DISPLAY` |
 
 `--weights` 和 `--sam2-checkpoint` 的默认路径相对 `FDPOSE_ROOT`；直接运行 CLI 时若未设置该变量，则以源码仓库根目录为准。权重是 Git LFS 指针时，加载前会报出恢复命令。
 
 ## 6. 输出
 
-桌面脚本将结果写入 `artifacts/gemini-*/` 或 `artifacts/d415-live-*`；ROS 2 launch 写入 `output` 指定目录。
+桌面脚本将结果写入 `artifacts/gemini-*/`；ROS 2 launch 写入 `output` 指定目录。
 
 | 文件 | 内容 |
 | --- | --- |

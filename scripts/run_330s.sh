@@ -71,8 +71,8 @@ mkdir -p artifacts
 run_dir=$(mktemp -d "artifacts/gemini-$(date +%Y%m%d-%H%M%S).XXXXXX")
 live=${FDPOSE_ENTRY:-src/fdpose_perception/fdpose_perception/live_pose.py}
 part=${FDPOSE_PART:-dn110_u031}
-pose_args=(--camera orbbec-ros --camera-namespace /gemini --serial "$serial"
-  --part "$part" --orientation-mode axis-stable --mask-backend sam2
+pose_args=(--camera-namespace /gemini --serial "$serial"
+  --part "$part" --orientation-mode axis-stable
   --frames 0 --output "$run_dir/poses")
 if ! $headless && [[ -n ${DISPLAY:-} ]]; then pose_args+=(--show); fi
 pose_args+=("$@")

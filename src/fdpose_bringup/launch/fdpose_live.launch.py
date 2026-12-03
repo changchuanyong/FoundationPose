@@ -1,4 +1,4 @@
-"""Launch the FoundationPose live pose app: D415 or Gemini, desktop or headless."""
+"""Launch the FoundationPose live pose app against the Orbbec Gemini, desktop or headless."""
 
 import os
 from pathlib import Path
@@ -16,8 +16,7 @@ DEFAULT_PYTHON = os.environ.get(
 def generate_launch_description():
     root = LaunchConfiguration("project_root")
     entry = PathJoinSubstitution([root, "src", "fdpose_perception", "fdpose_perception", "live_pose.py"])
-    flags = ["--camera", LaunchConfiguration("camera"),
-             "--camera-namespace", LaunchConfiguration("camera_namespace"),
+    flags = ["--camera-namespace", LaunchConfiguration("camera_namespace"),
              "--serial", LaunchConfiguration("serial"),
              "--part", LaunchConfiguration("part"),
              "--orientation-mode", LaunchConfiguration("orientation_mode"),
@@ -35,7 +34,6 @@ def generate_launch_description():
         DeclareLaunchArgument("output"),
         DeclareLaunchArgument("pose_topic", default_value="/fdpose_dn110/pose"),
         DeclareLaunchArgument("frames", default_value="60"),
-        DeclareLaunchArgument("camera", default_value="orbbec-ros"),
         ExecuteProcess(cmd=[LaunchConfiguration("python"), "-u", entry] + flags,
                        cwd=root,
                        additional_env={"FDPOSE_ROOT": root, "PYTHONNOUSERSITE": "1"},

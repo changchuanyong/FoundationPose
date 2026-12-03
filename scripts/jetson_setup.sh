@@ -117,13 +117,13 @@ stage_conda() {
     "$CONDA_EXE" create --yes --prefix "$CONDA_ENV" "python=$PYTHON_VERSION" pip tk
   fi
   check_python
-  local req_pattern='^[[:space:]]*ultralytics([[:space:]<=>].*)?$'
+  local req_pattern='^$'
   if [ "$PYTHON_VERSION" = 3.12 ]; then
     # R39 uses the wheel's CUDA 13 libraries, not the R36 cuDSS/cuSolver shims.
     "$PY" -m pip install -q --upgrade pip wheel
     "$PY" -m pip install --index-url "$TORCH_INDEX" --extra-index-url https://pypi.org/simple \
       "torch==$TORCH_VERSION" "torchvision==$TORCHVISION_VERSION"
-    req_pattern+='|^[[:space:]]*nvidia-cudss-cu12=='
+    req_pattern='^[[:space:]]*nvidia-cudss-cu12=='
   else
     "$PY" -m pip install -q --upgrade pip setuptools wheel
     install_r36_torch
@@ -133,8 +133,6 @@ stage_conda() {
   grep -Ev "$req_pattern" "$REQ" > "$WORK/runtime-requirements.txt"
   printf 'torch==%s\ntorchvision==%s\n' "$TORCH_VERSION" "$TORCHVISION_VERSION" > "$WORK/torch-constraints.txt"
   "$PY" -m pip install -c "$WORK/torch-constraints.txt" -r "$WORK/runtime-requirements.txt"
-  # Ultralytics declares opencv-python; this project intentionally provides headless OpenCV 5.x instead.
-  "$PY" -m pip install --no-deps "ultralytics==8.4.210"
   if "$PY" -m pip show opencv-python >/dev/null 2>&1; then
     die "remove the conflicting opencv-python package; use opencv-python-headless only"
   fi

@@ -120,7 +120,7 @@ class PosePipeline:
     """
 
     def __init__(self, session, detector, segment_box, corners, K, validate,
-                 *, init_width, est_refine_iter, mask_backend, check_period_s=0.6):
+                 *, init_width, est_refine_iter, check_period_s=0.6):
         self.session = session
         self.detector = detector
         self.segment_box = segment_box
@@ -129,7 +129,6 @@ class PosePipeline:
         self.validate = validate
         self.init_width = init_width
         self.est_refine_iter = est_refine_iter
-        self.mask_backend = mask_backend
         self.check_period_s = check_period_s
 
     def seek(self, ui, output):
@@ -183,7 +182,7 @@ class PosePipeline:
                 if not ui.present(bgr, status):
                     return None
                 continue
-            mask_info = {"mask_backend": self.mask_backend}
+            mask_info = {"mask_backend": "sam2"}
             if candidate.score is not None:
                 mask_info["sam2_score"] = candidate.score
             overlay = bgr.copy()

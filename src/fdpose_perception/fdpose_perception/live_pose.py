@@ -16,7 +16,7 @@ import numpy as np
 CODE_ROOT = Path(__file__).resolve().parents[3]
 ROOT = Path(os.environ.get("FDPOSE_ROOT", CODE_ROOT)).resolve()
 sys.path.insert(0, str(CODE_ROOT / "src/fdpose_perception"))
-from fdpose_perception.camera import open_d415, RGBDTimeout
+from fdpose_perception.camera import RGBDTimeout
 from fdpose_perception.adapters.detector import Sam2Segmenter, TargetDetector
 from fdpose_perception.adapters.foundationpose import draw_pose, make_validate
 from fdpose_perception.adapters.ros2 import PosePublisher
@@ -40,9 +40,7 @@ def add_common_args(parser, root):
     parser.add_argument("--orientation-mode", choices=("raw", "axis-stable"), default="raw",
                         help="axis-stable adds a stable axial reference for axis-only tasks; roll is unobserved")
     parser.add_argument("--class-id", type=int, help="Override the profile class ID in YOLO weights")
-    parser.add_argument("--mask-backend", choices=("sam2", "yolo-seg"), default="sam2")
     parser.add_argument("--sam2-checkpoint", type=Path, default=root / "weights/sam2.1_hiera_small.pt")
-    parser.add_argument("--camera", choices=("d415", "orbbec-ros"), default="d415")
     parser.add_argument("--camera-namespace", default="/gemini", help="ROS 2 namespace for Orbbec")
     parser.add_argument("--serial", required=True, help="Expected camera serial number")
     parser.add_argument("--output", type=Path, required=True)
@@ -81,27 +79,25 @@ def validate_inputs(parser, args):
     if not (args.foundationpose / "estimater.py").is_file():
         parser.error(f"Project FoundationPose source not found: {args.foundationpose}")
     if args.detector == "roi-sam2":
-        if args.mask_backend != "sam2":
-            parser.error("--detector roi-sam2 requires --mask-backend sam2")
         if args.target_roi is None and not getattr(args, "show", False):
             parser.error("Headless pipe mode needs --target-roi X0 Y0 X1 Y1 (normalized 0..1)")
         if args.target_roi is not None:
             x0, y0, x1, y1 = args.target_roi
             if not (0 <= x0 < x1 <= 1 and 0 <= y0 < y1 <= 1):
                 parser.error("--target-roi must satisfy 0 <= X0 < X1 <= 1 and 0 <= Y0 < Y1 <= 1")
+    if args.detector == "yolo" and args.weights.suffix.lower() != ".engine":
+        parser.error(f"Pipe detector needs a TensorRT .engine: {args.weights}")
     paths = [args.mesh, args.geometry]
     if args.detector == "yolo":
         paths.append(args.weights)
     for path in paths:
         if path is None or not path.is_file():
             parser.error(f"Input file not found: {path}")
-    if args.mask_backend == "sam2" and not args.sam2_checkpoint.is_file():
+    if not args.sam2_checkpoint.is_file():
         parser.error(f"SAM2 checkpoint not found: {args.sam2_checkpoint}")
-    checkpoints = []
+    checkpoints = [args.sam2_checkpoint]
     if args.detector == "yolo":
         checkpoints.append(args.weights)
-    if args.mask_backend == "sam2":
-        checkpoints.append(args.sam2_checkpoint)
     lfs_header = b"version https://git-lfs.github.com/spec/v1"
     for path in checkpoints:
         with path.open("rb") as checkpoint:
@@ -128,7 +124,6 @@ def bootstrap(args, root):
     import trimesh
 
     args.output.mkdir(parents=True, exist_ok=False)
-    os.environ.setdefault("YOLO_CONFIG_DIR", str(args.output.parent / "ultralytics"))
     os.environ.setdefault("FDONPOSE_TMP", str(args.output / "tmp"))
     sys.path.insert(0, str(args.foundationpose.resolve()))
     from estimater import FoundationPose, set_seed
@@ -140,14 +135,12 @@ def bootstrap(args, root):
     mesh = trimesh.load(args.mesh, force="mesh")
     mesh.apply_scale(UNIT_TO_M[args.mesh_units])
     corners = np.asarray(list(product(*mesh.bounds.T)))
-    segmenter = None
-    if args.mask_backend == "sam2":
-        segmenter = Sam2Segmenter(args.sam2_checkpoint, root / "third_party/sam2")
+    segmenter = Sam2Segmenter(args.sam2_checkpoint, root / "third_party/sam2")
     if args.detector == "roi-sam2":
         from fdpose_perception.adapters.pipe_roi import PipeRoiDetector
         detector = PipeRoiDetector(segmenter, args.target_roi, args.output)
     else:
-        detector = TargetDetector(args.weights, args.mask_backend, args.class_id, args.class_name)
+        detector = TargetDetector(args.weights, args.class_id, args.class_name)
     estimator = FoundationPose(model_pts=mesh.vertices, model_normals=mesh.vertex_normals,
                                mesh=mesh, debug=0, debug_dir=str(args.output))
     session = TrackingSession(estimator, torch.cuda.synchronize)
@@ -164,9 +157,9 @@ def tracking_statistics(recorder):
 
 
 def build_summary(args, metadata, recorder, segmenter, *, extra=None):
-    summary = {"camera_serial": metadata["serial"], "camera_backend": args.camera,
+    summary = {"camera_serial": metadata["serial"], "camera_backend": "orbbec-ros",
                "camera_metadata": metadata, "resolution": metadata["rgb_resolution"],
-               "initialization_mask": "SAM2.1_hiera_small" if segmenter else "yolo-seg",
+               "initialization_mask": "SAM2.1_hiera_small",
                "part": args.part,
                "class_id": args.class_id if args.detector == "yolo" else None,
                "detector": args.detector, "target_roi": args.target_roi,
@@ -195,8 +188,6 @@ def write_summary(output, summary):
 def parse_args(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     add_common_args(parser, ROOT)
-    parser.add_argument("--stream-width", type=int, default=640, help="D415 stream width")
-    parser.add_argument("--stream-height", type=int, default=480, help="D415 stream height")
     parser.add_argument("--show", action="store_true",
                         help="Show live RGB and pose overlays on the desktop")
     parser.add_argument("--ros-pose-topic", help="Publish target poses as geometry_msgs/PoseStamped")
@@ -212,8 +203,8 @@ def parse_args(argv=None):
         parser.error("--class-id must be nonnegative")
     if args.frames < 0:
         parser.error("--frames must be nonnegative")
-    if args.stream_width <= 0 or args.stream_height <= 0 or args.init_width <= 0:
-        parser.error("--stream-width, --stream-height and --init-width must be positive")
+    if args.init_width <= 0:
+        parser.error("--init-width must be positive")
     if args.est_refine_iter < 1:
         parser.error("--est-refine-iter must be positive")
     if args.ros_pose_topic is not None and not args.ros_pose_topic.startswith('/'):
@@ -229,14 +220,11 @@ def main():
     cad_from_target = load_cad_from_target(args.geometry)
     model = bootstrap(args, ROOT)
     with ExitStack() as stack:
-        if args.camera == "orbbec-ros":
-            from fdpose_perception.orbbec_ros import open_orbbec_ros
+        from fdpose_perception.orbbec_ros import open_orbbec_ros
 
-            camera = stack.enter_context(open_orbbec_ros(args.serial, args.camera_namespace))
-        else:
-            camera = stack.enter_context(open_d415(args.serial, args.stream_width, args.stream_height))
+        camera = stack.enter_context(open_orbbec_ros(args.serial, args.camera_namespace))
         live_preview, preview = make_preview(camera.metadata["camera"], show=args.show,
-                                             spawned=args.camera == "orbbec-ros")
+                                             spawned=True)
         if preview:
             stack.callback(preview.close)
         K = camera.K
@@ -322,10 +310,9 @@ def main():
                           "axis_stable_field":"T_camera_target_axis_stable_m" if args.orientation_mode=="axis-stable" else None,
                           "axial_angle_observed":False if args.orientation_mode=="axis-stable" else None}),flush=True)
         pipeline = PosePipeline(model.session, model.detector,
-                                model.segmenter.segment_box if model.segmenter else None,
+                                model.segmenter.segment_box,
                                 model.corners, K, make_validate(model.corners, model.estimator, K),
-                                init_width=args.init_width, est_refine_iter=args.est_refine_iter,
-                                mask_backend=args.mask_backend)
+                                init_width=args.init_width, est_refine_iter=args.est_refine_iter)
         ui = SimpleNamespace(
             read_frame=read_frame,
             consume_stream_gap=consume_stream_gap,
@@ -336,8 +323,7 @@ def main():
             interactive=bool(preview),
             closed=lambda: preview.closed if preview else False)
         pipeline.run(ui, recorder, args.frames)
-        extra = {"requested_stream_fps": 30 if args.camera == "d415" else None}
-        extra["rgbd_timeout_events"] = timeout_count[0]
+        extra = {"rgbd_timeout_events": timeout_count[0]}
         extra.update(tracking_statistics(recorder))
         if live_preview:
             extra.update(live_preview.measurements())
