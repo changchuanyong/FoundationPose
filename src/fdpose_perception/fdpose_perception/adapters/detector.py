@@ -14,6 +14,9 @@ class TargetDetector:
     def set_reference_box(self, box):
         self.pipe_engine.set_reference_box(box)
 
+    def select_class(self, class_id, class_name=None):
+        self.pipe_engine.select_class(class_id, class_name)
+
     def predict(self, bgr, confidence=0.50):
         return self.pipe_engine.predict(bgr, confidence)
 

@@ -30,6 +30,7 @@ flowchart LR
 | `config/parts/` | 零件配置：网格、几何、权重、类别 ID 与类别名 |
 | `config/mesh/`、`config/geometry/` | 米制网格、原始 CAD 网格与网格→目标变换 |
 | `yolo_standalone/` | 独立 YOLO RGB-D 检测、ONNX/TensorRT 后端、TensorRT 构建与对拍 |
+| `tests/` | 8 类选择器回归测试（无需相机/GPU） |
 | `patches/` | FoundationPose 平台适配补丁及上游许可证 |
 
 ## 1. 部署（Spark）
@@ -86,6 +87,23 @@ bash scripts/run_330s.sh --headless --frames 120 # 跟踪 120 帧后正常退出
 
 Spark 启动脚本用 `FDPOSE_PART` 切换零件，例如 `FDPOSE_PART=dn110_u030 bash scripts/run_330s.sh`；也可直接追加 `--part dn110_u030`。
 
+### 桌面 8 类切换
+
+`--select-pipe` 在桌面预览中打开 8 类下拉框；切换时只调用 `PipeYoloDetector.select_class`，不重载引擎、不关闭相机：
+
+```bash
+bash scripts/run_pipe_selector.sh          # 默认类别 4
+bash scripts/run_330s.sh --select-pipe     # 需要 --show
+```
+
+每次切换创建 `output/NNN-<part>/`，根目录写 `target_switches.jsonl`。类别顺序由 `weights/pipe_yolo/classes.txt` 与 `config/parts/` 的 `class_id` 共同校验；顺序不一致或缺少零件配置会在启动时报错。切换模式要求 raw 朝向，且不发布 ROS 位姿。
+
+回归测试（无需相机/GPU）：
+
+```bash
+FDPOSE_PYTHON=~/robot_stack/envs/fdpose-spark/bin/python bash scripts/test_pipe_selector.sh
+```
+
 ## 4. ROS 2 launch（可选）
 
 ```bash
@@ -119,6 +137,7 @@ launch 不启动相机驱动，需先在另一终端启动 Orbbec 驱动（参�
 | `--frames` | `60` | 注册后跟踪帧数，`0` 为持续运行 |
 | `--init-width` / `--est-refine-iter` | `640` / `3` | 注册降采样宽度、注册精化轮数 |
 | `--show` | 关 | 桌面预览，需要 `DISPLAY` |
+| `--select-pipe` | 关 | 桌面 8 类下拉切换，复用同一个引擎；需要 `--show`、raw 朝向 |
 
 `--weights` 和 `--sam2-checkpoint` 的默认路径相对 `FDPOSE_ROOT`；直接运行 CLI 时若未设置该变量，则以源码仓库根目录为准。权重是 Git LFS 指针时，加载前会报出恢复命令。
 

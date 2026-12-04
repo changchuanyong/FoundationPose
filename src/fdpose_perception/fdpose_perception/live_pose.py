@@ -22,6 +22,7 @@ from fdpose_perception.adapters.foundationpose import draw_pose, make_validate
 from fdpose_perception.adapters.ros2 import PosePublisher
 from fdpose_perception.tracking import PosePipeline, TrackingSession, UNIT_TO_M, load_cad_from_target
 from fdpose_perception.parts import load_part, sha256_file
+from fdpose_perception.pipe_catalog import load_catalog, load_mesh_file, load_pipe_mesh
 from fdpose_perception.preview import make_preview
 from fdpose_perception.recording import Recorder, write_json
 
@@ -87,7 +88,10 @@ def validate_inputs(parser, args):
                 parser.error("--target-roi must satisfy 0 <= X0 < X1 <= 1 and 0 <= Y0 < Y1 <= 1")
     if args.detector == "yolo" and args.weights.suffix.lower() != ".engine":
         parser.error(f"Pipe detector needs a TensorRT .engine: {args.weights}")
-    paths = [args.mesh, args.geometry]
+    if args.pipe_targets:
+        paths = []
+    else:
+        paths = [args.mesh, args.geometry]
     if args.detector == "yolo":
         paths.append(args.weights)
     for path in paths:
@@ -118,23 +122,36 @@ def validate_inputs(parser, args):
                          "Rebuild the engine on this GPU/TensorRT and update engine_sha256.")
 
 
-def bootstrap(args, root):
+def bootstrap(args, root, *, pipe_target=None, previous=None):
     """Prepare the output directory and build the mesh, detector, estimator and session."""
     import torch
-    import trimesh
 
     args.output.mkdir(parents=True, exist_ok=False)
     os.environ.setdefault("FDONPOSE_TMP", str(args.output / "tmp"))
-    sys.path.insert(0, str(args.foundationpose.resolve()))
-    from estimater import FoundationPose, set_seed
+    if previous is None:
+        sys.path.insert(0, str(args.foundationpose.resolve()))
+        from estimater import FoundationPose, set_seed
 
-    logging.getLogger().setLevel(logging.WARNING)
-    set_seed(0)
+        logging.getLogger().setLevel(logging.WARNING)
+        set_seed(0)
     if not torch.cuda.is_available():
         raise RuntimeError("FoundationPose requires CUDA")
-    mesh = trimesh.load(args.mesh, force="mesh")
-    mesh.apply_scale(UNIT_TO_M[args.mesh_units])
+    if pipe_target is None:
+        mesh = load_mesh_file(args.mesh, args.mesh_units)
+    else:
+        mesh = load_pipe_mesh(pipe_target)
+        args.mesh, args.geometry = pipe_target.mesh, pipe_target.geometry
+        args.mesh_units = pipe_target.units
     corners = np.asarray(list(product(*mesh.bounds.T)))
+    if previous is not None:
+        previous.detector.select_class(args.class_id, args.class_name)
+        estimator = previous.estimator
+        estimator.debug_dir = str(args.output)
+        estimator.reset_object(model_pts=mesh.vertices, model_normals=mesh.vertex_normals, mesh=mesh)
+        session = TrackingSession(estimator, torch.cuda.synchronize)
+        session.reset_after_stream_gap()
+        return SimpleNamespace(mesh=mesh, corners=corners, detector=previous.detector,
+                               segmenter=previous.segmenter, estimator=estimator, session=session)
     segmenter = Sam2Segmenter(args.sam2_checkpoint, root / "third_party/sam2")
     if args.detector == "roi-sam2":
         from fdpose_perception.adapters.pipe_roi import PipeRoiDetector
@@ -190,10 +207,13 @@ def parse_args(argv=None):
     add_common_args(parser, ROOT)
     parser.add_argument("--show", action="store_true",
                         help="Show live RGB and pose overlays on the desktop")
+    parser.add_argument("--select-pipe", action="store_true",
+                        help="Open the 8-class dropdown and switch pipe targets without reloading the engine")
     parser.add_argument("--ros-pose-topic", help="Publish target poses as geometry_msgs/PoseStamped")
     parser.add_argument("--ros-axis-pose-topic", help="Separate topic for axis-stable reference poses; roll is unobserved")
     args = parser.parse_args(argv)
     resolve_part(parser, args)
+    args.pipe_targets = ()
     if args.ros_axis_pose_topic:
         if args.orientation_mode != "axis-stable" or not args.ros_axis_pose_topic.startswith("/"):
             parser.error("--ros-axis-pose-topic needs --orientation-mode axis-stable and an absolute topic")
@@ -211,124 +231,189 @@ def parse_args(argv=None):
         parser.error("--ros-pose-topic must be an absolute ROS topic")
     if args.show and not os.environ.get("DISPLAY"):
         parser.error("--show needs a desktop display. Run from a desktop terminal.")
+    if args.select_pipe:
+        if not args.show:
+            parser.error("--select-pipe needs --show")
+        if args.detector != "yolo" or not args.weights or args.weights.suffix.lower() != ".engine":
+            parser.error("--select-pipe needs the 8-class TensorRT engine")
+        if args.orientation_mode != "raw" or args.ros_pose_topic or args.ros_axis_pose_topic:
+            parser.error("--select-pipe needs raw orientation and does not publish ROS poses")
+        try:
+            args.pipe_targets = load_catalog(ROOT / "weights/pipe_yolo/classes.txt",
+                                             ROOT / "config/parts", ROOT)
+        except (OSError, ValueError) as exc:
+            parser.error(str(exc))
+        if not 0 <= args.class_id < len(args.pipe_targets):
+            parser.error(f"--class-id must be 0-{len(args.pipe_targets) - 1} with --select-pipe")
     validate_inputs(parser, args)
     return args
 
 
+def run_pose_session(args, model, cad_from_target, camera, live_preview, preview, stack, *, selection=None):
+    target_name = getattr(args, "class_name", "dn110mm-U031")
+
+    def closed():
+        return bool(preview and (preview.closed or
+                    (selection is not None and preview.selected() != selection)))
+
+    def present(bgr, status):
+        if selection is not None:
+            return live_preview.present(bgr, f"{target_name} | {status}", target=selection)
+        return preview.present(bgr, status) if preview else True
+
+    K = camera.K
+    frame_stamp_ns = None
+    pose_publisher = None
+    axis_publisher = None
+    if args.ros_pose_topic:
+        frame_id = camera.metadata.get("frame_id", "camera_color_optical_frame")
+        pose_publisher = PosePublisher(args.ros_pose_topic, frame_id)
+        stack.callback(pose_publisher.close)
+
+    if args.ros_axis_pose_topic:
+        frame_id = camera.metadata.get("frame_id", "camera_color_optical_frame")
+        axis_publisher = PosePublisher(args.ros_axis_pose_topic, frame_id, node_name="fdpose_axis_pose")
+        stack.callback(axis_publisher.close)
+
+    stream_gap = [False]
+    timeout_count = [0]
+
+    def consume_stream_gap():
+        gap = stream_gap[0]
+        stream_gap[0] = False
+        return gap
+
+    def read_frame():
+        nonlocal frame_stamp_ns
+        deadline = time.monotonic() + 60.0
+        interrupted = False
+        while True:
+            try:
+                frame = camera.read_frame()
+                break
+            except RGBDTimeout as exc:
+                timeout_count[0] += 1
+                interrupted = True
+                print(json.dumps({"event":"rgbd_wait", "reason":str(exc),
+                                  "timeout_count":timeout_count[0]}),flush=True)
+                if preview:
+                    if live_preview:
+                        live_preview.source = (0, 0)
+                    blank = np.zeros((camera.metadata["rgb_resolution"][1],
+                                      camera.metadata["rgb_resolution"][0],3),dtype=np.uint8)
+                    if not present(blank,"Camera stream interrupted | waiting for synchronized RGB-D | Q to quit"):
+                        raise KeyboardInterrupt
+                if time.monotonic() >= deadline:
+                    raise RGBDTimeout("Camera stream did not recover within 60 s; check camera driver/USB. " + str(exc)) from exc
+        if interrupted:
+            stream_gap[0] = True
+            print(json.dumps({"event":"rgbd_stream_recovered", "action":"reset_pose_before_reinitialization"}),flush=True)
+        if pose_publisher or axis_publisher:
+            publisher = pose_publisher or axis_publisher
+            frame_stamp_ns = camera.ros_stamp_ns() if camera.ros_stamp_ns else publisher.now_ns()
+        if live_preview:
+            live_preview.source = frame[2:4]
+        return frame
+    if args.detector == "roi-sam2" and model.detector.roi is None:
+        from fdpose_perception.adapters.pipe_roi import choose_roi
+        def selection_bgr():
+            rgb = camera.read_frame()[0]
+            return np.ascontiguousarray(rgb[:, :, ::-1])
+        model.detector.roi = choose_roi(selection_bgr(), read_bgr=selection_bgr)
+        args.target_roi = model.detector.roi
+
+    publish = (lambda target_pose: pose_publisher.publish(target_pose, frame_stamp_ns)) if pose_publisher else None
+    publish_axis = (lambda pose: axis_publisher.publish(pose,frame_stamp_ns)) if axis_publisher else None
+    recorder = Recorder(args.output, K, cad_from_target, publish=publish,
+                        orientation_mode=args.orientation_mode, publish_axis=publish_axis)
+    def draw_output(bgr, cad_pose, target_pose):
+        if args.orientation_mode == "axis-stable" and recorder.display_target_pose is not None:
+            target_pose = recorder.display_target_pose
+            cad_pose = target_pose @ np.linalg.inv(cad_from_target)
+        return draw_pose(K,bgr,cad_pose,target_pose,model.mesh.bounds)
+
+    def present_output(bgr,status):
+        if args.orientation_mode == "axis-stable":
+            status += " | Axis stable: axial angle UNOBSERVED"
+        return present(bgr, status)
+
+    print(json.dumps({"event":"orientation_output", "mode":args.orientation_mode,
+                      "raw_field":"T_camera_target_m",
+                      "axis_stable_field":"T_camera_target_axis_stable_m" if args.orientation_mode=="axis-stable" else None,
+                      "axial_angle_observed":False if args.orientation_mode=="axis-stable" else None}),flush=True)
+    pipeline = PosePipeline(model.session, model.detector,
+                            model.segmenter.segment_box,
+                            model.corners, K, make_validate(model.corners, model.estimator, K),
+                            init_width=args.init_width, est_refine_iter=args.est_refine_iter,
+                            target_name=target_name, show_yolo_box=selection is not None)
+    ui = SimpleNamespace(
+        read_frame=read_frame,
+        consume_stream_gap=consume_stream_gap,
+        present=present_output,
+        emit=lambda obj: print(json.dumps({"class_name": target_name, **obj}
+                                          if selection is not None else obj), flush=True),
+        log=lambda msg: print(msg, flush=True),
+        draw=draw_output,
+        interactive=bool(preview),
+        closed=closed)
+    pipeline.run(ui, recorder, args.frames,
+                 warmup_frames=12 if selection is None or selection[0] == 0 else 0)
+    extra = {"rgbd_timeout_events": timeout_count[0]}
+    if selection is not None:
+        extra["selection_revision"] = selection[0]
+    extra.update(tracking_statistics(recorder))
+    if live_preview:
+        extra.update(live_preview.measurements())
+    write_summary(args.output, build_summary(args, camera.metadata, recorder, model.segmenter,
+                                             extra=extra))
+
+
 def main():
     args = parse_args()
-    cad_from_target = load_cad_from_target(args.geometry)
-    model = bootstrap(args, ROOT)
     with ExitStack() as stack:
         from fdpose_perception.orbbec_ros import open_orbbec_ros
 
         camera = stack.enter_context(open_orbbec_ros(args.serial, args.camera_namespace))
         live_preview, preview = make_preview(camera.metadata["camera"], show=args.show,
-                                             spawned=True)
+                                             spawned=True,
+                                             names=tuple(t.name for t in args.pipe_targets),
+                                             initial_class=args.class_id)
         if preview:
             stack.callback(preview.close)
-        K = camera.K
-        frame_stamp_ns = None
-        pose_publisher = None
-        axis_publisher = None
-        if args.ros_pose_topic:
-            frame_id = camera.metadata.get("frame_id", "camera_color_optical_frame")
-            pose_publisher = PosePublisher(args.ros_pose_topic, frame_id)
-            stack.callback(pose_publisher.close)
-
-        if args.ros_axis_pose_topic:
-            frame_id = camera.metadata.get("frame_id", "camera_color_optical_frame")
-            axis_publisher = PosePublisher(args.ros_axis_pose_topic, frame_id, node_name="fdpose_axis_pose")
-            stack.callback(axis_publisher.close)
-
-        stream_gap = [False]
-        timeout_count = [0]
-
-        def consume_stream_gap():
-            gap = stream_gap[0]
-            stream_gap[0] = False
-            return gap
-
-        def read_frame():
-            nonlocal frame_stamp_ns
-            deadline = time.monotonic() + 60.0
-            interrupted = False
-            while True:
-                try:
-                    frame = camera.read_frame()
-                    break
-                except RGBDTimeout as exc:
-                    timeout_count[0] += 1
-                    interrupted = True
-                    print(json.dumps({"event":"rgbd_wait", "reason":str(exc),
-                                      "timeout_count":timeout_count[0]}),flush=True)
-                    if preview:
-                        if live_preview:
-                            live_preview.source = (0, 0)
-                        blank = np.zeros((camera.metadata["rgb_resolution"][1],
-                                          camera.metadata["rgb_resolution"][0],3),dtype=np.uint8)
-                        if not preview.present(blank,"Camera stream interrupted | waiting for synchronized RGB-D | Q to quit"):
-                            raise KeyboardInterrupt
-                    if time.monotonic() >= deadline:
-                        raise RGBDTimeout("Camera stream did not recover within 60 s; check camera driver/USB. " + str(exc)) from exc
-            if interrupted:
-                stream_gap[0] = True
-                print(json.dumps({"event":"rgbd_stream_recovered", "action":"reset_pose_before_reinitialization"}),flush=True)
-            if pose_publisher or axis_publisher:
-                publisher = pose_publisher or axis_publisher
-                frame_stamp_ns = camera.ros_stamp_ns() if camera.ros_stamp_ns else publisher.now_ns()
-            if live_preview:
-                live_preview.source = frame[2:4]
-            return frame
         print(json.dumps(camera.metadata), flush=True)
-        if args.detector == "roi-sam2" and model.detector.roi is None:
-            from fdpose_perception.adapters.pipe_roi import choose_roi
-            def selection_bgr():
-                rgb = camera.read_frame()[0]
-                return np.ascontiguousarray(rgb[:, :, ::-1])
-            model.detector.roi = choose_roi(selection_bgr(), read_bgr=selection_bgr)
-            args.target_roi = model.detector.roi
+        if not args.pipe_targets:
+            cad_from_target = load_cad_from_target(args.geometry)
+            model = bootstrap(args, ROOT)
+            run_pose_session(args, model, cad_from_target, camera, live_preview, preview, stack)
+            return
 
-
-        publish = (lambda target_pose: pose_publisher.publish(target_pose, frame_stamp_ns)) if pose_publisher else None
-        publish_axis = (lambda pose: axis_publisher.publish(pose,frame_stamp_ns)) if axis_publisher else None
-        recorder = Recorder(args.output, K, cad_from_target, publish=publish,
-                            orientation_mode=args.orientation_mode, publish_axis=publish_axis)
-        def draw_output(bgr, cad_pose, target_pose):
-            if args.orientation_mode == "axis-stable" and recorder.display_target_pose is not None:
-                target_pose = recorder.display_target_pose
-                cad_pose = target_pose @ np.linalg.inv(cad_from_target)
-            return draw_pose(K,bgr,cad_pose,target_pose,model.mesh.bounds)
-
-        def present_output(bgr,status):
-            if args.orientation_mode == "axis-stable":
-                status += " | Axis stable: axial angle UNOBSERVED"
-            return preview.present(bgr,status) if preview else True
-
-        print(json.dumps({"event":"orientation_output", "mode":args.orientation_mode,
-                          "raw_field":"T_camera_target_m",
-                          "axis_stable_field":"T_camera_target_axis_stable_m" if args.orientation_mode=="axis-stable" else None,
-                          "axial_angle_observed":False if args.orientation_mode=="axis-stable" else None}),flush=True)
-        pipeline = PosePipeline(model.session, model.detector,
-                                model.segmenter.segment_box,
-                                model.corners, K, make_validate(model.corners, model.estimator, K),
-                                init_width=args.init_width, est_refine_iter=args.est_refine_iter)
-        ui = SimpleNamespace(
-            read_frame=read_frame,
-            consume_stream_gap=consume_stream_gap,
-            present=present_output,
-            emit=lambda obj: print(json.dumps(obj), flush=True),
-            log=lambda msg: print(msg, flush=True),
-            draw=draw_output,
-            interactive=bool(preview),
-            closed=lambda: preview.closed if preview else False)
-        pipeline.run(ui, recorder, args.frames)
-        extra = {"rgbd_timeout_events": timeout_count[0]}
-        extra.update(tracking_statistics(recorder))
-        if live_preview:
-            extra.update(live_preview.measurements())
-        write_summary(args.output, build_summary(args, camera.metadata, recorder, model.segmenter,
-                                                 extra=extra))
+        args.output.mkdir(parents=True, exist_ok=False)
+        os.environ.setdefault("FDONPOSE_TMP", str(args.output / "tmp"))
+        model = None
+        with (args.output / "target_switches.jsonl").open("x", encoding="utf-8") as switches:
+            while not preview.closed:
+                selection = preview.selected()
+                revision, class_id = selection
+                target = args.pipe_targets[class_id]
+                active = argparse.Namespace(**vars(args))
+                active.part = target.part
+                active.class_id, active.class_name = target.class_id, target.name
+                active.mesh, active.geometry = target.mesh, target.geometry
+                active.mesh_units = target.units
+                active.output = args.output / f"{revision:03d}-{target.part}"
+                event = {"event": "pipe_selected", "revision": revision, "class_id": target.class_id,
+                         "class_name": target.name, "part": target.part,
+                         "mesh": str(target.mesh), "mesh_units": target.units,
+                         "output": str(active.output)}
+                switches.write(json.dumps(event) + "\n")
+                switches.flush()
+                print(json.dumps(event), flush=True)
+                model = bootstrap(active, ROOT, pipe_target=target, previous=model)
+                cad_from_target = load_cad_from_target(active.geometry)
+                run_pose_session(active, model, cad_from_target, camera, live_preview, preview, stack,
+                                 selection=selection)
+                if preview.selected() == selection:
+                    break
 
 
 if __name__ == "__main__":

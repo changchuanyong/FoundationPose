@@ -120,7 +120,8 @@ class PosePipeline:
     """
 
     def __init__(self, session, detector, segment_box, corners, K, validate,
-                 *, init_width, est_refine_iter, check_period_s=0.6):
+                 *, init_width, est_refine_iter, check_period_s=0.6,
+                 target_name="dn110mm-U031", show_yolo_box=False):
         self.session = session
         self.detector = detector
         self.segment_box = segment_box
@@ -130,13 +131,29 @@ class PosePipeline:
         self.init_width = init_width
         self.est_refine_iter = est_refine_iter
         self.check_period_s = check_period_s
+        self.target_name = target_name
+        self.show_yolo_box = show_yolo_box
+
+    def draw_detection(self, bgr, detection):
+        if self.show_yolo_box and detection is not None:
+            box, confidence, _ = detection
+            x0, y0, x1, y1 = np.rint(box).astype(int)
+            color = (0, 200, 255)
+            cv2.rectangle(bgr, (x0, y0), (x1, y1), color, 2)
+            cv2.putText(bgr, f"{self.target_name} {confidence:.0%}", (x0, max(14, y0 - 5)),
+                        cv2.FONT_HERSHEY_SIMPLEX, 0.45, color, 1, cv2.LINE_AA)
+        return bgr
 
     def seek(self, ui, output):
         deadline = float("inf") if ui.interactive else time.monotonic() + 25
         status = "Aim at the target"
         while time.monotonic() < deadline:
             started = time.perf_counter()
+            if ui.closed():
+                return None
             rgb, depth, number, timestamp = ui.read_frame()
+            if ui.closed():
+                return None
             if getattr(ui, "consume_stream_gap", lambda: False)():
                 self.session.reset_after_stream_gap()
                 ui.emit({"event":"tracking_reset_after_camera_gap"})
@@ -150,7 +167,7 @@ class PosePipeline:
             detection = self.detector.predict(bgr)
             if detection is None or not box_in_view(detection[0], bgr.shape):
                 status = "Aim at the target" if detection is None else "Target clipped | Move it fully into view"
-                if not ui.present(bgr, f"{status} | Q or Esc to quit"):
+                if not ui.present(self.draw_detection(bgr, detection), f"{status} | Q or Esc to quit"):
                     return None
                 continue
             box, confidence, mask = detection
@@ -165,12 +182,12 @@ class PosePipeline:
                     return (recovered, rgb, depth, bgr, bgr, number, timestamp,
                             elapsed, validation, "recover")
                 status = "Recovering from last confirmed pose"
-                if not ui.present(bgr, status):
+                if not ui.present(self.draw_detection(bgr, detection), status):
                     return None
                 continue
             if action == "wait":
                 status = "Waiting before registration retry"
-                if not ui.present(bgr, status):
+                if not ui.present(self.draw_detection(bgr, detection), status):
                     return None
                 continue
             self.session.begin_registration(time.monotonic())
@@ -179,7 +196,7 @@ class PosePipeline:
                                                  self.segment_box)
             except RejectedMask as exc:
                 status = str(exc)
-                if not ui.present(bgr, status):
+                if not ui.present(self.draw_detection(bgr, detection), status):
                     return None
                 continue
             mask_info = {"mask_backend": "sam2"}
@@ -190,8 +207,11 @@ class PosePipeline:
                                       interpolation=cv2.INTER_NEAREST).astype(bool)
             overlay[overlay_mask] = (overlay[overlay_mask] * 0.55
                                      + np.array([0, 255, 0]) * 0.45).astype(np.uint8)
-            x0, y0, x1, y1 = np.rint(box).astype(int)
-            cv2.rectangle(overlay, (x0, y0), (x1, y1), (0, 200, 255), 2)
+            if self.show_yolo_box:
+                self.draw_detection(overlay, detection)
+            else:
+                x0, y0, x1, y1 = np.rint(box).astype(int)
+                cv2.rectangle(overlay, (x0, y0), (x1, y1), (0, 200, 255), 2)
             cv2.imwrite(str(output / "candidate_mask.jpg"), overlay)
             if not ui.present(overlay, "Target mask | Initializing FoundationPose"):
                 return None
@@ -214,8 +234,10 @@ class PosePipeline:
         ui.log(f"No aligned target pose before timeout: {status}")
         return None
 
-    def run(self, ui, recorder, frames):
-        for _ in range(12):
+    def run(self, ui, recorder, frames, *, warmup_frames=12):
+        for _ in range(warmup_frames):
+            if ui.closed():
+                return
             ui.read_frame()
         image = last_overlay = None
         recorder.open()
@@ -239,7 +261,7 @@ class PosePipeline:
                     recorder.init_ms = elapsed
                     cv2.imwrite(str(recorder.output / "initial_mask.jpg"), mask_overlay)
                     cv2.imwrite(str(recorder.output / "first_pose.jpg"), image)
-                if not ui.present(image, "Tracking dn110mm-U031 | Q or Esc to quit"):
+                if not ui.present(image, f"Tracking {self.target_name} | Q or Esc to quit"):
                     break
                 next_check_at = 0.0
                 while not frames or recorder.tracked_poses < frames:
@@ -308,7 +330,7 @@ class PosePipeline:
                     last_overlay = bgr, pose, target_pose
                     if ui.interactive:
                         image = ui.draw(bgr, pose, target_pose)
-                        ui.present(image, "Tracking dn110mm-U031 | Q or Esc to quit")
+                        ui.present(image, f"Tracking {self.target_name} | Q or Esc to quit")
                     recorder.duration += time.perf_counter() - started
                     if ui.closed():
                         break

@@ -21,20 +21,26 @@ class PipeYoloDetector:
             raise RuntimeError(
                 f"TensorRT Python bindings not importable (tried {runtime}); "
                 "run scripts/setup_pipe_tensorrt.sh or set FDPOSE_TENSORRT_PATH") from exc
-        self.class_id = class_id
-        if not 0 <= class_id < len(self.session.names):
-            raise ValueError(f"Class {class_id} is outside 0..{len(self.session.names)-1} in {weights}")
-        self.class_name = class_name or self.session.names[class_id]
+        self.weights = weights
         self.names = self.session.names
-        if self.names[class_id] != self.class_name:
-            raise ValueError(f"Class {class_id} is {self.names[class_id]!r} in {weights}, "
-                             f"not {self.class_name!r}")
+        self.select_class(class_id, class_name)
+
+    def select_class(self, class_id, class_name=None):
+        """Switch the detected class without rebuilding the TensorRT session."""
+        if not 0 <= class_id < len(self.names):
+            raise ValueError(f"Class {class_id} is outside 0..{len(self.names)-1} in {self.weights}")
+        name = class_name or self.names[class_id]
+        if self.names[class_id] != name:
+            raise ValueError(f"Class {class_id} is {self.names[class_id]!r} in {self.weights}, "
+                             f"not {name!r}")
+        self.class_id = class_id
+        self.class_name = name
         self.reference_box = None
         self.last_ms = None
         self.last_candidates = []
         print(json.dumps({"event":"target_detector", "backend":"TensorRT-FP16",
-                          "weights":str(weights), "class_id":class_id,
-                          "class_name":self.names[class_id]}),flush=True)
+                          "weights":str(self.weights), "class_id":class_id,
+                          "class_name":name}),flush=True)
 
     def set_reference_box(self, box):
         self.reference_box = None if box is None else np.asarray(box,dtype=float)
