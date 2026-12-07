@@ -1,22 +1,28 @@
 """TensorRT 10 explicit I/O with CUDA runtime; same raw outputs as the ONNX model."""
 import ctypes as C
-import ctypes.util
 import json
 from pathlib import Path
+import sys
+import sysconfig
 from types import SimpleNamespace
 import numpy as np
 
 class Cuda:
     def __init__(self):
-        candidates = [ctypes.util.find_library('cudart'), 'libcudart.so.13', 'libcudart.so.12']
-        for candidate in filter(None, candidates):
-            try:
-                self.lib=C.CDLL(candidate)
-                break
-            except OSError:
+        prefix = Path(sys.prefix).resolve()
+        wheel_root = Path(sysconfig.get_path("platlib")) / "nvidia"
+        library_dirs = (prefix / "lib", *prefix.glob("targets/*/lib"), *wheel_root.glob("*/lib"))
+        for name in ("libcudart.so.13", "libcudart.so.12"):
+            for directory in library_dirs:
+                library = (directory / name).resolve()
+                if library.is_relative_to(prefix) and library.is_file():
+                    self.lib = C.CDLL(str(library))
+                    break
+            else:
                 continue
+            break
         else:
-            raise RuntimeError('CUDA runtime library not found (libcudart.so.13/.so.12)')
+            raise RuntimeError("Install the CUDA runtime (libcudart) in the fdpose Conda environment.")
         signatures={
             'cudaSetDevice':([C.c_int],C.c_int),
             'cudaMalloc':([C.POINTER(C.c_void_p),C.c_size_t],C.c_int),

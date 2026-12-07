@@ -13,22 +13,21 @@ def _pose_process(context):
         return LaunchConfiguration(name).perform(context)
 
     root = Path(option("project_root")).resolve()
-    package = root / "src/fdpose_perception"
-    entry = package / "fdpose_perception/live_pose.py"
-    logger = package / "fdpose_perception/run_log.py"
-    if not entry.is_file():
-        raise RuntimeError(f"Set project_root to the fdpose checkout (live_pose.py missing under {root}).")
-    python = option("python")
+    launcher = root / "scripts/run_live.sh"
+    if not launcher.is_file():
+        raise RuntimeError(f"Set project_root to the fdpose checkout (launcher missing under {root}).")
+    environment = {"FDPOSE_ROOT": str(root)}
+    if python := option("python"):
+        environment["FDPOSE_PYTHON"] = python
     flags = ["--camera-namespace", option("camera_namespace"), "--serial", option("serial"),
              "--part", option("part"), "--orientation-mode", option("orientation_mode"),
              "--ros-pose-topic", option("pose_topic"), "--frames", option("frames")]
     if output := option("output"):
         flags.extend(("--output", output))
     return [ExecuteProcess(
-        cmd=[python, "-B", str(logger), "--label", "pose", "--",
-             python, "-u", "-B", str(entry), *flags],
+        cmd=["bash", str(launcher), "--pose-only", *flags],
         cwd=str(root),
-        additional_env={"FDPOSE_ROOT": str(root), "PYTHONNOUSERSITE": "1"},
+        additional_env=environment,
         output="screen",
     )]
 
@@ -39,7 +38,7 @@ def generate_launch_description():
                    if project_root else DeclareLaunchArgument("project_root"))
     return LaunchDescription([
         project_arg,
-        DeclareLaunchArgument("python", default_value=os.environ.get("FDPOSE_PYTHON", "python3")),
+        DeclareLaunchArgument("python", default_value="", description="Optional Conda Python path"),
         DeclareLaunchArgument("camera_namespace", default_value="/gemini"),
         DeclareLaunchArgument("serial"),
         DeclareLaunchArgument("part", default_value="dn110_u031"),

@@ -1,7 +1,6 @@
 """YOLO11 TensorRT detection restricted to the configured DN110 part class."""
 from pathlib import Path
 import os
-import sys
 import time
 import json
 import cv2
@@ -10,9 +9,6 @@ import numpy as np
 
 class PipeYoloDetector:
     def __init__(self, weights, class_id, class_name=None):
-        runtime = os.environ.get("FDPOSE_TENSORRT_PATH")
-        if runtime:
-            sys.path.append(runtime)
         try:
             from .pipe_trt_session import TensorRTSession
             classes = Path(weights).parent.parent / "classes.txt"
@@ -22,8 +18,7 @@ class PipeYoloDetector:
             self.session = TensorRTSession(weights, classes=classes)
         except ModuleNotFoundError as exc:
             raise RuntimeError(
-                "Install the TensorRT Python bindings in the active environment "
-                "or set FDPOSE_TENSORRT_PATH.") from exc
+                "Install the TensorRT Python bindings in the fdpose Conda environment.") from exc
         self.weights = weights
         self.names = self.session.names
         self.select_class(class_id, class_name)
