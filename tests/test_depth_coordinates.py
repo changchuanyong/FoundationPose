@@ -1,8 +1,12 @@
 """Synthetic geometry tests; these do not replace testing the actual RGB-D camera."""
 import copy
+from pathlib import Path
+import sys
 import unittest
 import cv2
 import numpy as np
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'tools/yolo_standalone'))
 from depth_coordinates import add_center_coordinates
 
 

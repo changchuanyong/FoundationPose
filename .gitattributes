@@ -20,6 +20,6 @@
 *.PLY   binary
 
 # 模型权重
-weights/sam2.1_hiera_small.pt filter=lfs diff=lfs merge=lfs -text
-config/mesh/DN110_U031_detail_foundationpose_m.ply filter=lfs diff=lfs merge=lfs -text
-config/mesh/cad/*.PLY filter=lfs diff=lfs merge=lfs -text
+assets/weights/sam2.1_hiera_small.pt filter=lfs diff=lfs merge=lfs -text
+assets/mesh/DN110_U031_detail_foundationpose_m.ply filter=lfs diff=lfs merge=lfs -text
+assets/mesh/cad/*.PLY filter=lfs diff=lfs merge=lfs -text

@@ -10,17 +10,20 @@ import numpy as np
 
 class PipeYoloDetector:
     def __init__(self, weights, class_id, class_name=None):
-        root = Path(__file__).resolve().parents[4]
-        runtime = Path(os.environ.get("FDPOSE_TENSORRT_PATH") or root / ".runtime/pipe-tensorrt")
-        if runtime.is_dir():
-            sys.path.append(str(runtime))
+        runtime = os.environ.get("FDPOSE_TENSORRT_PATH")
+        if runtime:
+            sys.path.append(runtime)
         try:
             from .pipe_trt_session import TensorRTSession
-            self.session = TensorRTSession(weights)
+            classes = Path(weights).parent.parent / "classes.txt"
+            root = Path(os.environ.get("FDPOSE_ROOT", Path(__file__).resolve().parents[4]))
+            if not classes.is_file():
+                classes = root / "assets/weights/pipe_yolo/classes.txt"
+            self.session = TensorRTSession(weights, classes=classes)
         except ModuleNotFoundError as exc:
             raise RuntimeError(
-                f"TensorRT Python bindings not importable (tried {runtime}); "
-                "run scripts/setup_pipe_tensorrt.sh or set FDPOSE_TENSORRT_PATH") from exc
+                "Install the TensorRT Python bindings in the active environment "
+                "or set FDPOSE_TENSORRT_PATH.") from exc
         self.weights = weights
         self.names = self.session.names
         self.select_class(class_id, class_name)
@@ -80,11 +83,21 @@ class PipeYoloDetector:
             reference_area = np.maximum(self.reference_box[2:]-self.reference_box[:2],0).prod()
             overlap = intersection/np.maximum(area+reference_area-intersection,1e-9)
             ids = ids[overlap >= .20]
-        for i in ids[np.argsort(-scores[ids])]:
-            row=pred[i]
+        def to_box(row):
             box=(np.r_[row[:2]-row[2:4]/2,row[:2]+row[2:4]/2]-[dw,dh,dw,dh])/scale
             box[[0,2]]=np.clip(box[[0,2]],0,w)
             box[[1,3]]=np.clip(box[[1,3]],0,h)
+            return box
+
+        def inside_frame(box, margin=2):
+            return (box[0] >= margin and box[1] >= margin
+                    and box[2] <= w-margin and box[3] <= h-margin)
+
+        # Registration rejects masks cut by the frame, so with several same-class
+        # pipes in view prefer a fully visible one over a clipped higher score.
+        ranked = ids[np.argsort(-scores[ids])]
+        for i in [i for i in ranked if inside_frame(to_box(pred[i]))] or ranked:
+            box = to_box(pred[i])
             if box[2]<=box[0] or box[3]<=box[1]:
                 continue
             self.last_candidates=[{"class_id":self.class_id,"class_name":self.names[self.class_id],

@@ -1,1 +1,0 @@
-pyorbbecsdk2==2.1.3

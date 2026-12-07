@@ -1,5 +1,4 @@
 """User-prompted SAM2 pipe segmentation; no charger-specific detector."""
-import json
 import numpy as np
 
 
@@ -64,17 +63,13 @@ def choose_roi(bgr, read_bgr=None):
 
 
 class PipeRoiDetector:
-    def __init__(self, segmenter, roi, output):
+    def __init__(self, segmenter, roi):
         self.segmenter = segmenter
         self.roi = roi
-        self.output = output
 
     def predict(self, bgr, confidence=0.50):
         if self.roi is None:
             self.roi = choose_roi(bgr)
-        roi_file = self.output / "target_roi.json"
-        if not roi_file.exists():
-            roi_file.write_text(json.dumps({"target_roi": self.roi}, indent=2)+"\n")
         h, w = bgr.shape[:2]
         box = np.array(self.roi) * [w, h, w, h]
         mask, score = self.segmenter.segment_box(np.ascontiguousarray(bgr[:, :, ::-1]), box)

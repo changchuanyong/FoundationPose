@@ -36,13 +36,13 @@ class Cuda:
 
 class TensorRTSession:
     """Minimal session interface used by Detector, owned by one inference thread."""
-    def __init__(self,path):
+    def __init__(self, path, *, classes=None):
         import tensorrt as trt
         self.trt=trt;self.logger=trt.Logger(trt.Logger.WARNING)
         self.runtime=trt.Runtime(self.logger);self.cuda=Cuda();self.allocations=[];self.stream=C.c_void_p()
         self.cuda.check(self.cuda.lib.cudaStreamCreate(C.byref(self.stream)))
         self.engine=self.runtime.deserialize_cuda_engine(Path(path).read_bytes())
-        if self.engine is None:raise RuntimeError('TensorRT engine deserialization failed; rebuild on this Spark')
+        if self.engine is None:raise RuntimeError('TensorRT engine deserialization failed; rebuild with the target GPU and TensorRT')
         self.context=self.engine.create_execution_context()
         if self.context is None:raise RuntimeError('TensorRT execution context creation failed')
         self.inputs=[];self.outputs=[];self.buffers={}
@@ -56,8 +56,8 @@ class TensorRTSession:
             (self.inputs if self.engine.get_tensor_mode(name)==trt.TensorIOMode.INPUT else self.outputs).append(desc)
         if len(self.inputs)!=1 or len(self.outputs)!=1:raise ValueError('Expected one input and one output')
         if self.inputs[0].shape!=[1,3,640,640] or self.outputs[0].shape!=[1,12,8400]:raise ValueError('Unexpected engine shapes')
-        classes=Path(path).parent.parent/'classes.txt'
-        self.names=classes.read_text().splitlines()
+        classes = Path(classes) if classes is not None else Path(path).parent.parent / 'classes.txt'
+        self.names = classes.read_text(encoding='utf-8').splitlines()
         if len(self.names)!=8:raise ValueError('Expected 8 class names')
     def get_inputs(self):return self.inputs
     def get_outputs(self):return self.outputs

@@ -8,6 +8,7 @@ import logging
 import os
 from pathlib import Path
 import sys
+from tempfile import TemporaryDirectory
 import time
 from types import SimpleNamespace
 
@@ -15,13 +16,15 @@ import numpy as np
 
 CODE_ROOT = Path(__file__).resolve().parents[3]
 ROOT = Path(os.environ.get("FDPOSE_ROOT", CODE_ROOT)).resolve()
+# FoundationPose caches WARP kernels under $PWD/.cache/warp; keep generated files in var/.
+os.environ.setdefault("WARP_CACHE_DIR", str(ROOT / "var/cache/warp"))
 sys.path.insert(0, str(CODE_ROOT / "src/fdpose_perception"))
 from fdpose_perception.camera import RGBDTimeout
 from fdpose_perception.adapters.detector import Sam2Segmenter, TargetDetector
 from fdpose_perception.adapters.foundationpose import draw_pose, make_validate
 from fdpose_perception.adapters.ros2 import PosePublisher
 from fdpose_perception.tracking import PosePipeline, TrackingSession, UNIT_TO_M, load_cad_from_target
-from fdpose_perception.parts import load_part, sha256_file
+from fdpose_perception.parts import load_part, validate_engine
 from fdpose_perception.pipe_catalog import load_catalog, load_mesh_file, load_pipe_mesh
 from fdpose_perception.preview import make_preview
 from fdpose_perception.recording import Recorder, write_json
@@ -41,10 +44,12 @@ def add_common_args(parser, root):
     parser.add_argument("--orientation-mode", choices=("raw", "axis-stable"), default="raw",
                         help="axis-stable adds a stable axial reference for axis-only tasks; roll is unobserved")
     parser.add_argument("--class-id", type=int, help="Override the profile class ID in YOLO weights")
-    parser.add_argument("--sam2-checkpoint", type=Path, default=root / "weights/sam2.1_hiera_small.pt")
+    parser.add_argument("--sam2-checkpoint", type=Path,
+                        default=root / "assets/weights/sam2.1_hiera_small.pt")
     parser.add_argument("--camera-namespace", default="/gemini", help="ROS 2 namespace for Orbbec")
     parser.add_argument("--serial", required=True, help="Expected camera serial number")
-    parser.add_argument("--output", type=Path, required=True)
+    parser.add_argument("--output", type=Path,
+                        help="Export pose JSONL and summaries to a new directory")
     parser.add_argument("--frames", type=int, default=60,
                         help="Tracking frames after initialization, 0 for continuous")
     parser.add_argument("--init-width", type=int, default=640,
@@ -110,24 +115,26 @@ def validate_inputs(parser, args):
             parser.error(f"Model weights not downloaded: {path} is a Git LFS pointer. "
                          "Install git-lfs, then run 'git lfs install --local' and "
                          "'git lfs pull' from the repository root.")
-    profile_weights = args.part_profile.get("weights")
-    engine_sha256 = args.part_profile.get("engine_sha256")
-    if (args.detector == "yolo" and engine_sha256 and profile_weights
-            and args.weights.suffix.lower() == ".engine"
-            and Path(profile_weights).resolve() == args.weights.resolve()):
-        actual = sha256_file(args.weights)
-        if actual != engine_sha256:
-            parser.error(f"Engine checksum mismatch: {args.weights} is {actual}, but "
-                         f"{args.part_profile['path']} expects {engine_sha256}. "
-                         "Rebuild the engine on this GPU/TensorRT and update engine_sha256.")
+    if args.detector == "yolo":
+        profile_weights = args.part_profile.get("weights")
+        engine = args.weights.resolve()
+        canonical = ROOT / "assets/weights/pipe_yolo/models/best_fp16.engine"
+        expected = None
+        if profile_weights and Path(profile_weights).resolve() == engine:
+            expected = args.part_profile.get("engine_sha256")
+        try:
+            validate_engine(engine, expected_sha256=expected,
+                            require_manifest=engine == canonical.resolve())
+        except (OSError, ValueError) as exc:
+            parser.error(str(exc))
+    if args.output is not None and args.output.exists():
+        parser.error(f"Output directory already exists: {args.output}")
 
 
-def bootstrap(args, root, *, pipe_target=None, previous=None):
-    """Prepare the output directory and build the mesh, detector, estimator and session."""
+def bootstrap(args, root, scratch, *, pipe_target=None, previous=None):
+    """Build the mesh, detector, estimator and session using temporary workspace."""
     import torch
 
-    args.output.mkdir(parents=True, exist_ok=False)
-    os.environ.setdefault("FDONPOSE_TMP", str(args.output / "tmp"))
     if previous is None:
         sys.path.insert(0, str(args.foundationpose.resolve()))
         from estimater import FoundationPose, set_seed
@@ -146,8 +153,10 @@ def bootstrap(args, root, *, pipe_target=None, previous=None):
     if previous is not None:
         previous.detector.select_class(args.class_id, args.class_name)
         estimator = previous.estimator
-        estimator.debug_dir = str(args.output)
+        previous_mesh = Path(estimator.mesh_path) if estimator.mesh_path else None
         estimator.reset_object(model_pts=mesh.vertices, model_normals=mesh.vertex_normals, mesh=mesh)
+        if previous_mesh is not None and previous_mesh.parent == scratch:
+            previous_mesh.unlink(missing_ok=True)
         session = TrackingSession(estimator, torch.cuda.synchronize)
         session.reset_after_stream_gap()
         return SimpleNamespace(mesh=mesh, corners=corners, detector=previous.detector,
@@ -155,11 +164,11 @@ def bootstrap(args, root, *, pipe_target=None, previous=None):
     segmenter = Sam2Segmenter(args.sam2_checkpoint, root / "third_party/sam2")
     if args.detector == "roi-sam2":
         from fdpose_perception.adapters.pipe_roi import PipeRoiDetector
-        detector = PipeRoiDetector(segmenter, args.target_roi, args.output)
+        detector = PipeRoiDetector(segmenter, args.target_roi)
     else:
         detector = TargetDetector(args.weights, args.class_id, args.class_name)
     estimator = FoundationPose(model_pts=mesh.vertices, model_normals=mesh.vertex_normals,
-                               mesh=mesh, debug=0, debug_dir=str(args.output))
+                               mesh=mesh, debug=0, debug_dir=str(scratch))
     session = TrackingSession(estimator, torch.cuda.synchronize)
     return SimpleNamespace(mesh=mesh, corners=corners, detector=detector, segmenter=segmenter,
                            estimator=estimator, session=session)
@@ -173,7 +182,7 @@ def tracking_statistics(recorder):
             "last_position_xyz_m": recorder.translations[-1].tolist() if recorder.translations else None}
 
 
-def build_summary(args, metadata, recorder, segmenter, *, extra=None):
+def build_summary(args, metadata, recorder, *, extra=None):
     summary = {"camera_serial": metadata["serial"], "camera_backend": "orbbec-ros",
                "camera_metadata": metadata, "resolution": metadata["rgb_resolution"],
                "initialization_mask": "SAM2.1_hiera_small",
@@ -198,7 +207,8 @@ def build_summary(args, metadata, recorder, segmenter, *, extra=None):
 
 
 def write_summary(output, summary):
-    write_json(Path(output) / "summary.json", summary)
+    if output is not None:
+        write_json(output / "summary.json", summary)
     print(json.dumps(summary, ensure_ascii=False), flush=True)
 
 
@@ -207,8 +217,8 @@ def parse_args(argv=None):
     add_common_args(parser, ROOT)
     parser.add_argument("--show", action="store_true",
                         help="Show live RGB and pose overlays on the desktop")
-    parser.add_argument("--select-pipe", action="store_true",
-                        help="Open the 8-class dropdown and switch pipe targets without reloading the engine")
+    parser.add_argument("--select-pipe", action=argparse.BooleanOptionalAction, default=None,
+                        help="8-class dropdown in the GUI; default on when --show uses the TensorRT engine")
     parser.add_argument("--ros-pose-topic", help="Publish target poses as geometry_msgs/PoseStamped")
     parser.add_argument("--ros-axis-pose-topic", help="Separate topic for axis-stable reference poses; roll is unobserved")
     args = parser.parse_args(argv)
@@ -231,15 +241,22 @@ def parse_args(argv=None):
         parser.error("--ros-pose-topic must be an absolute ROS topic")
     if args.show and not os.environ.get("DISPLAY"):
         parser.error("--show needs a desktop display. Run from a desktop terminal.")
+    if args.select_pipe is None:
+        # The desktop GUI shows the 8-class dropdown by default; headless, roi-sam2 and
+        # ROS publishing keep the single-target path unless --select-pipe is explicit.
+        args.select_pipe = bool(
+            args.show and args.detector == "yolo"
+            and args.weights and args.weights.suffix.lower() == ".engine"
+            and not (args.ros_pose_topic or args.ros_axis_pose_topic))
     if args.select_pipe:
         if not args.show:
             parser.error("--select-pipe needs --show")
         if args.detector != "yolo" or not args.weights or args.weights.suffix.lower() != ".engine":
             parser.error("--select-pipe needs the 8-class TensorRT engine")
-        if args.orientation_mode != "raw" or args.ros_pose_topic or args.ros_axis_pose_topic:
-            parser.error("--select-pipe needs raw orientation and does not publish ROS poses")
+        if args.ros_pose_topic or args.ros_axis_pose_topic:
+            parser.error("--select-pipe does not publish ROS poses; use --no-select-pipe or drop the topic")
         try:
-            args.pipe_targets = load_catalog(ROOT / "weights/pipe_yolo/classes.txt",
+            args.pipe_targets = load_catalog(ROOT / "assets/weights/pipe_yolo/classes.txt",
                                              ROOT / "config/parts", ROOT)
         except (OSError, ValueError) as exc:
             parser.error(str(exc))
@@ -324,7 +341,7 @@ def run_pose_session(args, model, cad_from_target, camera, live_preview, preview
 
     publish = (lambda target_pose: pose_publisher.publish(target_pose, frame_stamp_ns)) if pose_publisher else None
     publish_axis = (lambda pose: axis_publisher.publish(pose,frame_stamp_ns)) if axis_publisher else None
-    recorder = Recorder(args.output, K, cad_from_target, publish=publish,
+    recorder = Recorder(args.output, cad_from_target, publish=publish,
                         orientation_mode=args.orientation_mode, publish_axis=publish_axis)
     def draw_output(bgr, cad_pose, target_pose):
         if args.orientation_mode == "axis-stable" and recorder.display_target_pose is not None:
@@ -364,14 +381,22 @@ def run_pose_session(args, model, cad_from_target, camera, live_preview, preview
     extra.update(tracking_statistics(recorder))
     if live_preview:
         extra.update(live_preview.measurements())
-    write_summary(args.output, build_summary(args, camera.metadata, recorder, model.segmenter,
-                                             extra=extra))
+    write_summary(args.output, build_summary(args, camera.metadata, recorder, extra=extra))
 
 
 def main():
     args = parse_args()
     with ExitStack() as stack:
         from fdpose_perception.orbbec_ros import open_orbbec_ros
+
+        scratch = Path(stack.enter_context(TemporaryDirectory(
+            prefix="pose-", dir=os.environ.get("FDPOSE_RUN_TMP") or None))).resolve()
+        previous_tmp = os.environ.get("FDONPOSE_TMP")
+        if previous_tmp is None:
+            stack.callback(os.environ.pop, "FDONPOSE_TMP", None)
+        else:
+            stack.callback(os.environ.__setitem__, "FDONPOSE_TMP", previous_tmp)
+        os.environ["FDONPOSE_TMP"] = str(scratch)
 
         camera = stack.enter_context(open_orbbec_ros(args.serial, args.camera_namespace))
         live_preview, preview = make_preview(camera.metadata["camera"], show=args.show,
@@ -381,39 +406,44 @@ def main():
         if preview:
             stack.callback(preview.close)
         print(json.dumps(camera.metadata), flush=True)
+        if args.output is not None:
+            args.output.mkdir(parents=True, exist_ok=False)
         if not args.pipe_targets:
             cad_from_target = load_cad_from_target(args.geometry)
-            model = bootstrap(args, ROOT)
+            model = bootstrap(args, ROOT, scratch)
             run_pose_session(args, model, cad_from_target, camera, live_preview, preview, stack)
             return
 
-        args.output.mkdir(parents=True, exist_ok=False)
-        os.environ.setdefault("FDONPOSE_TMP", str(args.output / "tmp"))
+        switches = None
+        if args.output is not None:
+            switches = stack.enter_context((args.output / "target_switches.jsonl").open(
+                "x", encoding="utf-8"))
         model = None
-        with (args.output / "target_switches.jsonl").open("x", encoding="utf-8") as switches:
-            while not preview.closed:
-                selection = preview.selected()
-                revision, class_id = selection
-                target = args.pipe_targets[class_id]
-                active = argparse.Namespace(**vars(args))
-                active.part = target.part
-                active.class_id, active.class_name = target.class_id, target.name
-                active.mesh, active.geometry = target.mesh, target.geometry
-                active.mesh_units = target.units
+        while not preview.closed:
+            selection = preview.selected()
+            revision, class_id = selection
+            target = args.pipe_targets[class_id]
+            active = argparse.Namespace(**vars(args))
+            active.part = target.part
+            active.class_id, active.class_name = target.class_id, target.name
+            active.mesh, active.geometry = target.mesh, target.geometry
+            active.mesh_units = target.units
+            event = {"event": "pipe_selected", "revision": revision, "class_id": target.class_id,
+                     "class_name": target.name, "part": target.part,
+                     "mesh": str(target.mesh), "mesh_units": target.units}
+            if switches is not None:
                 active.output = args.output / f"{revision:03d}-{target.part}"
-                event = {"event": "pipe_selected", "revision": revision, "class_id": target.class_id,
-                         "class_name": target.name, "part": target.part,
-                         "mesh": str(target.mesh), "mesh_units": target.units,
-                         "output": str(active.output)}
+                active.output.mkdir()
+                event["output"] = str(active.output)
                 switches.write(json.dumps(event) + "\n")
                 switches.flush()
-                print(json.dumps(event), flush=True)
-                model = bootstrap(active, ROOT, pipe_target=target, previous=model)
-                cad_from_target = load_cad_from_target(active.geometry)
-                run_pose_session(active, model, cad_from_target, camera, live_preview, preview, stack,
-                                 selection=selection)
-                if preview.selected() == selection:
-                    break
+            print(json.dumps(event), flush=True)
+            model = bootstrap(active, ROOT, scratch, pipe_target=target, previous=model)
+            cad_from_target = load_cad_from_target(active.geometry)
+            run_pose_session(active, model, cad_from_target, camera, live_preview, preview, stack,
+                             selection=selection)
+            if preview.selected() == selection:
+                break
 
 
 if __name__ == "__main__":

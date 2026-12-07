@@ -16,7 +16,7 @@ from fdpose_perception.adapters.pipe_yolo import PipeYoloDetector
 from fdpose_perception.pipe_catalog import load_catalog, load_mesh_file
 from fdpose_perception.preview import _read_selection, _set_selection
 
-CLASSES = ROOT / 'weights/pipe_yolo/classes.txt'
+CLASSES = ROOT / 'assets/weights/pipe_yolo/classes.txt'
 PARTS = ROOT / 'config/parts'
 
 

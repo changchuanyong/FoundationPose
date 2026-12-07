@@ -12,8 +12,9 @@ from fdpose_perception.orbbec_ros import open_orbbec_ros
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("serial")
+    parser.add_argument("--camera-namespace", default="/gemini")
     args = parser.parse_args()
-    with open_orbbec_ros(args.serial) as camera:
+    with open_orbbec_ros(args.serial, args.camera_namespace) as camera:
         shape = tuple(reversed(camera.metadata["rgb_resolution"]))
         counts, stamps = [], []
         for _ in range(10):

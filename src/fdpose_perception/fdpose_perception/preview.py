@@ -64,7 +64,9 @@ def _display(title, updates, stopped, stats, selection, names):
         row = ttk.Frame(view.root, padding=(8, 6))
         row.pack(side="top", fill="x", before=view.label)
         ttk.Label(row, text="管件类别 / Pipe type").pack(side="left", padx=(0, 8))
-        selector = ttk.Combobox(row, state="readonly", values=names, width=23)
+        selector = ttk.Combobox(row, state="readonly",
+                                values=[f"{index} | {name}" for index, name in enumerate(names)],
+                                width=23)
         selector.current(_read_selection(selection)[1])
         selector.pack(side="left")
         ttk.Label(row, text="黄色：YOLO 2D 框    彩色轴：FoundationPose").pack(side="left", padx=12)

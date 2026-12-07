@@ -72,7 +72,7 @@ class TrackingSession:
     def __init__(self, estimator, synchronize):
         self.estimator = estimator
         self.synchronize = synchronize
-        self.confirmed_frame = None
+        self.confirmed_pose = None
         self._confirmed_state = None
         self._register_at = 0.0
 
@@ -97,13 +97,13 @@ class TrackingSession:
         self.synchronize()
         return pose
 
-    def confirm(self, rgb, depth, number, timestamp, pose):
-        self.confirmed_frame = rgb, depth, number, timestamp, pose.copy()
+    def confirm(self, pose):
+        self.confirmed_pose = pose.copy()
         self._confirmed_state = self.estimator.pose_last.clone()
 
     def reset_after_stream_gap(self):
         self.estimator.pose_last = None
-        self.confirmed_frame = None
+        self.confirmed_pose = None
         self._confirmed_state = None
         self._register_at = 0.0
 
@@ -144,15 +144,17 @@ class PosePipeline:
                         cv2.FONT_HERSHEY_SIMPLEX, 0.45, color, 1, cv2.LINE_AA)
         return bgr
 
-    def seek(self, ui, output):
+    def seek(self, ui):
         deadline = float("inf") if ui.interactive else time.monotonic() + 25
         status = "Aim at the target"
         while time.monotonic() < deadline:
             started = time.perf_counter()
             if ui.closed():
+                print(json.dumps({"event": "ui_closed", "stage": "seek"}), flush=True)
                 return None
             rgb, depth, number, timestamp = ui.read_frame()
             if ui.closed():
+                print(json.dumps({"event": "ui_closed", "stage": "seek_after_read"}), flush=True)
                 return None
             if getattr(ui, "consume_stream_gap", lambda: False)():
                 self.session.reset_after_stream_gap()
@@ -160,9 +162,9 @@ class PosePipeline:
             bgr = cv2.cvtColor(rgb, cv2.COLOR_RGB2BGR)
             if hasattr(self.detector, "set_reference_box"):
                 reference = None
-                if (self.session.confirmed_frame is not None
+                if (self.session.confirmed_pose is not None
                         and self.session.seek_action(time.monotonic()) == "recover"):
-                    reference = projected_box(self.K, self.corners, self.session.confirmed_frame[4])
+                    reference = projected_box(self.K, self.corners, self.session.confirmed_pose)
                 self.detector.set_reference_box(reference)
             detection = self.detector.predict(bgr)
             if detection is None or not box_in_view(detection[0], bgr.shape):
@@ -179,8 +181,7 @@ class PosePipeline:
                 if validation["accepted"]:
                     ui.emit({"event": "tracking_recovered", "frame": number,
                              "validation": validation, "backend": "last_confirmed_pose"})
-                    return (recovered, rgb, depth, bgr, bgr, number, timestamp,
-                            elapsed, validation, "recover")
+                    return recovered, bgr, number, timestamp, elapsed, validation, "recover"
                 status = "Recovering from last confirmed pose"
                 if not ui.present(self.draw_detection(bgr, detection), status):
                     return None
@@ -202,19 +203,20 @@ class PosePipeline:
             mask_info = {"mask_backend": "sam2"}
             if candidate.score is not None:
                 mask_info["sam2_score"] = candidate.score
-            overlay = bgr.copy()
-            overlay_mask = cv2.resize(candidate.mask.astype(np.uint8), (rgb.shape[1], rgb.shape[0]),
-                                      interpolation=cv2.INTER_NEAREST).astype(bool)
-            overlay[overlay_mask] = (overlay[overlay_mask] * 0.55
-                                     + np.array([0, 255, 0]) * 0.45).astype(np.uint8)
-            if self.show_yolo_box:
-                self.draw_detection(overlay, detection)
-            else:
-                x0, y0, x1, y1 = np.rint(box).astype(int)
-                cv2.rectangle(overlay, (x0, y0), (x1, y1), (0, 200, 255), 2)
-            cv2.imwrite(str(output / "candidate_mask.jpg"), overlay)
-            if not ui.present(overlay, "Target mask | Initializing FoundationPose"):
-                return None
+            if ui.interactive:
+                overlay = bgr.copy()
+                overlay_mask = cv2.resize(candidate.mask.astype(np.uint8),
+                                          (rgb.shape[1], rgb.shape[0]),
+                                          interpolation=cv2.INTER_NEAREST).astype(bool)
+                overlay[overlay_mask] = (overlay[overlay_mask] * 0.55
+                                         + np.array([0, 255, 0]) * 0.45).astype(np.uint8)
+                if self.show_yolo_box:
+                    self.draw_detection(overlay, detection)
+                else:
+                    x0, y0, x1, y1 = np.rint(box).astype(int)
+                    cv2.rectangle(overlay, (x0, y0), (x1, y1), (0, 200, 255), 2)
+                if not ui.present(overlay, "Target mask | Initializing FoundationPose"):
+                    return None
             started = time.perf_counter()
             initial = self.session.register(candidate.rgb, candidate.depth, candidate.K, candidate.mask,
                                             self.est_refine_iter)
@@ -228,9 +230,7 @@ class PosePipeline:
             ui.emit({"event": "registration_accepted", "frame": number,
                      "detector_confidence": confidence, **mask_info,
                      "validation": validation, "register_ms": elapsed})
-            return (initial, rgb, depth, bgr, overlay, number, timestamp,
-                    elapsed, validation, "register")
-        cv2.imwrite(str(output / "camera.jpg"), bgr)
+            return initial, bgr, number, timestamp, elapsed, validation, "register"
         ui.log(f"No aligned target pose before timeout: {status}")
         return None
 
@@ -239,30 +239,26 @@ class PosePipeline:
             if ui.closed():
                 return
             ui.read_frame()
-        image = last_overlay = None
         recorder.open()
         try:
             while not frames or recorder.tracked_poses < frames:
-                registration = self.seek(ui, recorder.output)
+                registration = self.seek(ui)
                 if registration is None:
                     break
-                (pose, rgb, depth, bgr, mask_overlay, number, timestamp,
-                 elapsed, validation, stage) = registration
+                pose, bgr, number, timestamp, elapsed, validation, stage = registration
                 target_pose = recorder.write_pose(pose, number, timestamp, stage, elapsed,
                                                   validation=validation)
                 if stage == "register":
                     recorder.registrations += 1
                 else:
                     recorder.recoveries += 1
-                self.session.confirm(rgb, depth, number, timestamp, pose)
-                last_overlay = bgr, pose, target_pose
-                image = ui.draw(bgr.copy(), pose, target_pose)
+                self.session.confirm(pose)
                 if recorder.registrations == 1 and stage == "register":
                     recorder.init_ms = elapsed
-                    cv2.imwrite(str(recorder.output / "initial_mask.jpg"), mask_overlay)
-                    cv2.imwrite(str(recorder.output / "first_pose.jpg"), image)
-                if not ui.present(image, f"Tracking {self.target_name} | Q or Esc to quit"):
-                    break
+                if ui.interactive:
+                    image = ui.draw(bgr, pose, target_pose)
+                    if not ui.present(image, f"Tracking {self.target_name} | Q or Esc to quit"):
+                        break
                 next_check_at = 0.0
                 while not frames or recorder.tracked_poses < frames:
                     started = time.perf_counter()
@@ -279,7 +275,7 @@ class PosePipeline:
                     pose = self.session.track(rgb, depth, self.K)
                     bgr = cv2.cvtColor(rgb, cv2.COLOR_RGB2BGR)
                     projection = projected_box(self.K, self.corners, pose)
-                    translation_change, rotation_change = pose_delta(self.session.confirmed_frame[4], pose)
+                    translation_change, rotation_change = pose_delta(self.session.confirmed_pose, pose)
                     change = {"translation_m": translation_change, "rotation_deg": rotation_change}
                     sudden_change = (translation_change > MAX_REVIEW_TRANSLATION_M
                                      or rotation_change > MAX_REVIEW_ROTATION_DEG)
@@ -292,22 +288,17 @@ class PosePipeline:
                         recorder.checks += 1
                         next_check_at = started + self.check_period_s
                         if not validation["accepted"]:
-                            rejected_pose = pose.copy()
                             rejected_validation = validation
                             recovered = self.session.track(rgb, depth, self.K, recover=True)
                             recovery_validation = self.validate(recovered, detection_box, depth)
-                            recorder.save_drift(self.session.confirmed_frame,
-                                                (rgb, depth, number, timestamp, rejected_pose),
-                                                rejected_pose, recovered, rejected_validation,
-                                                recovery_validation, (translation_change, rotation_change),
-                                                ui.emit)
                             if recovery_validation["accepted"]:
                                 pose, validation, stage = recovered, recovery_validation, "recover"
-                                translation_change, rotation_change = pose_delta(self.session.confirmed_frame[4], pose)
+                                translation_change, rotation_change = pose_delta(self.session.confirmed_pose, pose)
                                 change = {"translation_m": translation_change,
                                           "rotation_deg": rotation_change}
                                 recorder.recoveries += 1
                                 ui.emit({"event": "tracking_recovered", "frame": number,
+                                         "rejected_validation": rejected_validation,
                                          "validation": validation, "backend": "last_confirmed_pose"})
                             else:
                                 recorder.resets += 1
@@ -326,8 +317,7 @@ class PosePipeline:
                     recorder.translations.append(target_pose[:3, 3])
                     recorder.tracked_poses += 1
                     if validation is not None and validation["accepted"]:
-                        self.session.confirm(rgb, depth, number, timestamp, pose)
-                    last_overlay = bgr, pose, target_pose
+                        self.session.confirm(pose)
                     if ui.interactive:
                         image = ui.draw(bgr, pose, target_pose)
                         ui.present(image, f"Tracking {self.target_name} | Q or Esc to quit")
@@ -337,13 +327,9 @@ class PosePipeline:
                 if ui.closed():
                     break
         except KeyboardInterrupt:
-            pass
+            print(json.dumps({"event": "keyboard_interrupt"}), flush=True)
         finally:
             recorder.close()
-        if not ui.interactive and last_overlay is not None:
-            image = ui.draw(*last_overlay)
-        if image is not None:
-            cv2.imwrite(str(recorder.output / "last_pose.jpg"), image)
 
 
 def box_in_view(box, shape, margin=8):

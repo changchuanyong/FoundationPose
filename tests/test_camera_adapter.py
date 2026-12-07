@@ -1,8 +1,14 @@
 """Camera adapter contract tests with simulated SDK frames, not physical hardware."""
+import json
+from pathlib import Path
+import sys
+import tempfile
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 from types import SimpleNamespace as NS
 import numpy as np
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'tools/yolo_standalone'))
 import detect
 
 
@@ -33,17 +39,26 @@ class Frames:
     def as_frame_set(self):return self
 
 
-def fake_sdk(aligned_width=8,skew_us=20000):
-    state=NS(started=0,stopped=0,aligned=0,sync=False,match=False,streams=[])
+def fake_sdk(aligned_width=8, skew_us=20000, unavailable_kind=None):
+    state=NS(started=0,stopped=0,aligned=0,sync=False,match=False,streams=[],
+             profile_requests=[], default_requests=[])
     class Profiles:
-        def get_video_stream_profile(self,*args):return Profile()
-        def get_default_video_stream_profile(self):return Profile()
+        def __init__(self, kind):
+            self.kind = kind
+        def get_video_stream_profile(self, width, height, fmt, fps):
+            state.profile_requests.append((self.kind, width, height, fmt, fps))
+            if self.kind == unavailable_kind:
+                raise RuntimeError("No matching stream profile")
+            return Profile()
+        def get_default_video_stream_profile(self):
+            state.default_requests.append(self.kind)
+            return Profile()
     class Config:
         def enable_stream(self,profile):state.streams.append(profile)
         def set_frame_aggregate_output_mode(self,mode):state.aggregate=mode
     class Pipeline:
         def __init__(self,device):pass
-        def get_stream_profile_list(self,kind):return Profiles()
+        def get_stream_profile_list(self,kind):return Profiles(kind)
         def enable_frame_sync(self):state.sync=True
         def start(self,config):state.started+=1
         def wait_for_frames(self,timeout):return Frames(Frame(True,4,3,1000000+skew_us))
@@ -78,6 +93,9 @@ class AdapterTests(unittest.TestCase):
         self.assertEqual(state.align_target,'color')
         self.assertEqual(state.stopped,1)
         self.assertEqual(len(state.streams),2)
+        self.assertEqual(state.profile_requests, [
+            ('color', 1280, 720, 'MJPG', 30), ('depth', 1280, 720, 'Y16', 30),
+        ])
     def test_misaligned_depth_cannot_be_resized_into_xyz(self):
         ob,state=fake_sdk(aligned_width=4)
         with patch.object(detect,'list_devices',return_value=self.make_inventory(ob)):
@@ -97,6 +115,60 @@ class AdapterTests(unittest.TestCase):
         self.assertIsNone(frame['calibration'])
         self.assertFalse(state.sync)
         self.assertEqual(len(state.streams),1)
+
+    def test_60_fps_requests_both_exact_streams(self):
+        ob, state = fake_sdk()
+        with patch.object(detect, 'list_devices', return_value=self.make_inventory(ob)):
+            frames = detect.camera_frames(None, profile_name='848x480@60')
+            next(frames)
+            frames.close()
+        self.assertEqual(state.profile_requests, [
+            ('color', 848, 480, 'MJPG', 60), ('depth', 848, 480, 'Y16', 60),
+        ])
+
+    def test_unavailable_60_fps_profile_does_not_fall_back(self):
+        for kind, message in [('color', 'supported 848x480@60 RGB'), ('depth', '848x480@60 Y16 depth')]:
+            with self.subTest(kind=kind):
+                ob, state = fake_sdk(unavailable_kind=kind)
+                with patch.object(detect, 'list_devices', return_value=self.make_inventory(ob)):
+                    with self.assertRaisesRegex(RuntimeError, message):
+                        next(detect.camera_frames(None, profile_name='848x480@60'))
+                self.assertEqual(state.default_requests, [])
+                self.assertEqual(state.started, 0)
+
+    def test_ambiguous_camera_fails_before_opening_a_stream(self):
+        ob, state = fake_sdk()
+        ob, context, inventory = self.make_inventory(ob)
+        inventory.append((object(), {'name': 'Orbbec Gemini 335L', 'serial': 'OTHER'}))
+        with patch.object(detect, 'list_devices', return_value=(ob, context, inventory)):
+            with self.assertRaisesRegex(RuntimeError, 'Cannot uniquely select'):
+                next(detect.camera_frames(None))
+        self.assertEqual(state.started, 0)
+
+
+class ExportTests(unittest.TestCase):
+    def test_offline_writes_only_explicit_text_exports(self):
+        image = np.zeros((6, 8, 3), dtype=np.uint8)
+        model = Mock(provider='fake')
+        model.predict.side_effect = lambda *_: ([{'class_id': 0, 'class_name': 'pipe',
+                                                 'confidence': .9, 'xyxy': [0, 0, 7, 5]}], 1.5)
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            input_args = ['--image', str(root / 'image.jpg'), '--headless']
+            with (patch.object(detect, 'Detector', return_value=model),
+                  patch.object(detect.signal, 'signal'),
+                  patch.object(detect.cv2, 'imread', return_value=image),
+                  patch.object(detect.cv2, 'imencode') as encode):
+                detect.main(input_args)
+                self.assertEqual(list(root.iterdir()), [])
+                detect.main([*input_args, '--output', str(root)])
+                encode.assert_not_called()
+            output, = root.iterdir()
+            self.assertEqual({path.name for path in output.iterdir()},
+                             {'centers.csv', 'detections.jsonl', 'summary.json'})
+            result = json.loads((output / 'detections.jsonl').read_text(encoding='utf-8'))
+            self.assertIsNone(result['detections'][0]['xyz_camera_mm'])
+        self.assertEqual(model.close.call_count, 2)
 
 
 if __name__=='__main__':unittest.main(verbosity=2)
