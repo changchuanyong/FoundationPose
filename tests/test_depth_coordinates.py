@@ -6,7 +6,7 @@ import unittest
 import cv2
 import numpy as np
 
-sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'tools/yolo_standalone'))
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'src/yolo_standalone'))
 from depth_coordinates import add_center_coordinates
 
 
