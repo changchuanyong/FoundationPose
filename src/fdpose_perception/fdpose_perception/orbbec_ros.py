@@ -139,13 +139,15 @@ class OrbbecRosSource:
         self._condition = threading.Condition()
         self._stop = threading.Event()
         self._spin_error = None
-        qos = QoSProfile(depth=5, reliability=ReliabilityPolicy.BEST_EFFORT)
+        # A missing image leaves its matching color or depth frame unusable.
+        image_qos = QoSProfile(depth=5, reliability=ReliabilityPolicy.RELIABLE)
+        info_qos = QoSProfile(depth=5, reliability=ReliabilityPolicy.BEST_EFFORT)
         for kind in ('color', 'depth'):
             path = f'{namespace}/{kind}'
             node.create_subscription(Image, path + '/image_raw',
-                                     lambda msg, key=kind: self._receive_image(key, msg), qos)
+                                     lambda msg, key=kind: self._receive_image(key, msg), image_qos)
             node.create_subscription(CameraInfo, path + '/camera_info',
-                                     lambda msg, key=kind: self._receive_info(key, msg), qos)
+                                     lambda msg, key=kind: self._receive_info(key, msg), info_qos)
 
         self._thread = threading.Thread(target=self._spin, name="orbbec-rgbd", daemon=True)
         self._thread.start()

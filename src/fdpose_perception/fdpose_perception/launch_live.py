@@ -91,6 +91,9 @@ def _camera(serial, name, width, height):
         f"camera_name:={name}", f"serial_number:={serial}",
         f"color_width:={width}", f"color_height:={height}", "color_fps:=30",
         f"depth_width:={width}", f"depth_height:={height}", "depth_fps:=30",
+        # The Orbbec default profile publishes reliably.
+        "color_qos:=default", "color_qos_depth:=5",
+        "depth_qos:=default", "depth_qos_depth:=5",
         "depth_registration:=true", "align_mode:=SW", "enable_frame_sync:=true",
         "frame_aggregate_mode:=full_frame", "enable_depth_scale:=true",
         "enable_point_cloud:=false", "publish_tf:=false", "trigger_out_enabled:=false",
