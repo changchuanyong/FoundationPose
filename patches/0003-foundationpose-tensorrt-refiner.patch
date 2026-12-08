@@ -1,0 +1,61 @@
+diff --git a/estimater.py b/estimater.py
+index e147d56..472bb2e 100644
+--- a/estimater.py
++++ b/estimater.py
+@@ -94,7 +94,7 @@ class FoundationPose:
+     for k in self.mesh_tensors:
+       logging.info(f"Moving {k} to device {s}")
+       self.mesh_tensors[k] = self.mesh_tensors[k].to(s)
+-    if self.refiner is not None:
++    if self.refiner is not None and self.refiner.model is not None:
+       self.refiner.model.to(s)
+     if self.scorer is not None:
+       self.scorer.model.to(s)
+diff --git a/learning/training/predict_pose_refine.py b/learning/training/predict_pose_refine.py
+index fabb888..130fc2a 100644
+--- a/learning/training/predict_pose_refine.py
++++ b/learning/training/predict_pose_refine.py
+@@ -132,15 +132,20 @@ class PoseRefinePredictor:
+     logging.info(f"self.cfg: \n {OmegaConf.to_yaml(self.cfg)}")
+ 
+     self.dataset = PoseRefinePairH5Dataset(cfg=self.cfg, h5_file='', mode='test')
+-    self.model = RefineNet(cfg=self.cfg, c_in=self.cfg['c_in']).cuda()
+-
+-    logging.info(f"Using pretrained model from {ckpt_dir}")
+-    ckpt = torch.load(ckpt_dir)
+-    if 'model' in ckpt:
+-      ckpt = ckpt['model']
+-    self.model.load_state_dict(ckpt)
+-
+-    self.model.cuda().eval()
++    engine_path = os.environ.get('FDPOSE_REFINE_ENGINE')
++    if engine_path:
++      from fdpose_perception.foundationpose_refine_trt import FoundationPoseRefineTRT
++      self.trt_model = FoundationPoseRefineTRT(engine_path)
++      self.model = None
++    else:
++      self.trt_model = None
++      self.model = RefineNet(cfg=self.cfg, c_in=self.cfg['c_in']).cuda()
++      logging.info(f"Using pretrained model from {ckpt_dir}")
++      ckpt = torch.load(ckpt_dir)
++      if 'model' in ckpt:
++        ckpt = ckpt['model']
++      self.model.load_state_dict(ckpt)
++      self.model.cuda().eval()
+     logging.info("init done")
+     self.last_trans_update = None
+     self.last_rot_update = None
+@@ -187,8 +192,11 @@ class PoseRefinePredictor:
+         A = torch.cat([pose_data.rgbAs[b:b+bs].cuda(), pose_data.xyz_mapAs[b:b+bs].cuda()], dim=1).float()
+         B = torch.cat([pose_data.rgbBs[b:b+bs].cuda(), pose_data.xyz_mapBs[b:b+bs].cuda()], dim=1).float()
+         logging.info("forward start")
+-        with torch.cuda.amp.autocast(enabled=self.amp):
+-          output = self.model(A,B)
++        if self.trt_model is not None:
++          output = self.trt_model(A, B)
++        else:
++          with torch.cuda.amp.autocast(enabled=self.amp):
++            output = self.model(A,B)
+         for k in output:
+           output[k] = output[k].float()
+         logging.info("forward done")

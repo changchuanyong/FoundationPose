@@ -38,3 +38,15 @@ bash scripts/run_yolo.sh
 `var/log/` 保留最近 1,000 次运行日志。需要保存结果时加 `--output var/export/名称`，可导出位姿 JSONL 或检测 JSONL、CSV。Git 忽略整个 `var/`。
 
 本项目尚未声明许可证。FoundationPose 补丁附有上游许可。
+
+## FoundationPose TensorRT refiner
+
+实时位姿默认使用 TensorRT FP16 refine 引擎；注册、跟踪的几何渲染与坐标更新仍由 FoundationPose/PyTorch 执行，score 网络也仍使用 PyTorch。这不是整套 FoundationPose 的 TensorRT 化。首次部署必须在目标 Jetson/Spark 上、使用该机的 FoundationPose 权重和 TensorRT 环境构建引擎：
+
+```bash
+python scripts/export_foundationpose_refine.py \
+  --foundationpose third_party/FoundationPose \
+  --output var/engines/foundationpose_refine_fp16.engine
+```
+
+需要在 upstream checkout 中应用 `config/upstream.json` 列出的补丁。运行时可用 `--refine-backend pytorch` 回退；也可用 `--refine-engine PATH` 指定目标 GPU 上构建的引擎。TensorRT engine 不跨 GPU / TensorRT 版本保证兼容。首次接入需用相同 RGB-D 样本核对 TensorRT 与 PyTorch 的 `trans`/`rot` 输出、位姿误差和恢复次数；当前仓库不包含 FoundationPose refine checkpoint 或已构建的 engine。

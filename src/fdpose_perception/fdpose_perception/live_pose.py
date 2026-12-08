@@ -56,6 +56,11 @@ def add_common_args(parser, root):
                         help="Downscale RGB, depth and mask for registration to this width")
     parser.add_argument("--est-refine-iter", type=int, default=3,
                         help="Registration refinement iterations")
+    parser.add_argument("--refine-backend", choices=("tensorrt", "pytorch"), default="tensorrt",
+                        help="FoundationPose refine-network backend (default: tensorrt)")
+    parser.add_argument("--refine-engine", type=Path,
+                        default=root / "var/engines/foundationpose_refine_fp16.engine",
+                        help="TensorRT engine built for the target GPU")
 
 
 def resolve_part(parser, args):
@@ -136,6 +141,16 @@ def bootstrap(args, root, scratch, *, pipe_target=None, previous=None):
     import torch
 
     if previous is None:
+        if args.refine_backend == "tensorrt":
+            engine = args.refine_engine.expanduser().resolve()
+            if not engine.is_file():
+                raise FileNotFoundError(
+                    f"FoundationPose TensorRT refiner engine not found: {engine}. "
+                    "Build it on the target GPU with scripts/export_foundationpose_refine.py, "
+                    "or pass --refine-backend pytorch.")
+            os.environ["FDPOSE_REFINE_ENGINE"] = str(engine)
+        else:
+            os.environ.pop("FDPOSE_REFINE_ENGINE", None)
         sys.path.insert(0, str(args.foundationpose.resolve()))
         from estimater import FoundationPose, set_seed
 
@@ -196,6 +211,8 @@ def build_summary(args, metadata, recorder, *, extra=None):
                "orientation_mode":args.orientation_mode,
                "axial_angle_observed":False if args.orientation_mode=="axis-stable" else None,
                "est_refine_iter": args.est_refine_iter,
+               "refine_backend": args.refine_backend,
+               "refine_engine": str(args.refine_engine) if args.refine_backend == "tensorrt" else None,
                "register_ms": recorder.init_ms, "registrations": recorder.registrations,
                "tracked_poses": recorder.tracked_poses, "tracking_checks": recorder.checks,
                "tracking_recoveries": recorder.recoveries, "tracking_resets": recorder.resets,

@@ -45,9 +45,13 @@ def _check_pose(pose_args, headless):
     from estimater import mycpp
     if mycpp is None or not hasattr(mycpp, "cluster_poses"):
         raise RuntimeError("Build the FoundationPose mycpp extension for the active Python ABI.")
-    for path in (ROOT / "third_party/sam2/sam2/build_sam.py",
-                 args.foundationpose / "weights/2023-10-28-18-33-37/model_best.pth",
-                 args.foundationpose / "weights/2024-01-11-20-02-45/model_best.pth"):
+    required_assets = [ROOT / "third_party/sam2/sam2/build_sam.py",
+                       args.foundationpose / "weights/2024-01-11-20-02-45/model_best.pth"]
+    if args.refine_backend == "tensorrt":
+        required_assets.append(args.refine_engine)
+    else:
+        required_assets.append(args.foundationpose / "weights/2023-10-28-18-33-37/model_best.pth")
+    for path in required_assets:
         if not path.is_file():
             raise FileNotFoundError(f"Missing deployment asset: {path}")
     import hydra  # noqa: F401
