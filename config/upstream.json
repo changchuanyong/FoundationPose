@@ -8,7 +8,8 @@
     "patches": [
       "patches/0001-platform-compat.patch",
       "patches/0002-draw-xyz-axis-tiplength.patch",
-      "patches/0003-foundationpose-tensorrt-refiner.patch"
+      "patches/0003-foundationpose-tensorrt-refiner.patch",
+      "patches/0004-foundationpose-registration-shortlist.patch"
     ]
   },
   "pytorch3d": {

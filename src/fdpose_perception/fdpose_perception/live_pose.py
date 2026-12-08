@@ -61,6 +61,10 @@ def add_common_args(parser, root):
     parser.add_argument("--refine-engine", type=Path,
                         default=root / "var/engines/foundationpose_refine_fp16.engine",
                         help="TensorRT engine built for the target GPU")
+    parser.add_argument("--profile-tracking", action="store_true",
+                        help="Export split timings for accepted tracking frames")
+    parser.add_argument("--refine-empty-cache", action=argparse.BooleanOptionalAction, default=True,
+                        help="Clear unused CUDA allocations after each refine call")
 
 
 def resolve_part(parser, args):
@@ -184,6 +188,14 @@ def bootstrap(args, root, scratch, *, pipe_target=None, previous=None):
         detector = TargetDetector(args.weights, args.class_id, args.class_name)
     estimator = FoundationPose(model_pts=mesh.vertices, model_normals=mesh.vertex_normals,
                                mesh=mesh, debug=0, debug_dir=str(scratch))
+    refiner = estimator.refiner
+    if args.profile_tracking and not hasattr(refiner, "profile_tracking"):
+        raise RuntimeError("Apply the FoundationPose tracking profiling patch first")
+    if hasattr(refiner, "profile_tracking"):
+        refiner.profile_tracking = args.profile_tracking
+        refiner.clear_cuda_cache = args.refine_empty_cache
+    elif not args.refine_empty_cache:
+        raise RuntimeError("Apply the FoundationPose tracking profiling patch first")
     session = TrackingSession(estimator, torch.cuda.synchronize)
     return SimpleNamespace(mesh=mesh, corners=corners, detector=detector, segmenter=segmenter,
                            estimator=estimator, session=session)
@@ -213,6 +225,7 @@ def build_summary(args, metadata, recorder, *, extra=None):
                "est_refine_iter": args.est_refine_iter,
                "refine_backend": args.refine_backend,
                "refine_engine": str(args.refine_engine) if args.refine_backend == "tensorrt" else None,
+               "refine_empty_cache": args.refine_empty_cache,
                "register_ms": recorder.init_ms, "registrations": recorder.registrations,
                "tracked_poses": recorder.tracked_poses, "tracking_checks": recorder.checks,
                "tracking_recoveries": recorder.recoveries, "tracking_resets": recorder.resets,
@@ -389,6 +402,7 @@ def run_pose_session(args, model, cad_from_target, camera, live_preview, preview
         log=lambda msg: print(msg, flush=True),
         draw=draw_output,
         interactive=bool(preview),
+        profile_tracking=args.profile_tracking,
         closed=closed)
     pipeline.run(ui, recorder, args.frames,
                  warmup_frames=12 if selection is None or selection[0] == 0 else 0)
@@ -396,6 +410,15 @@ def run_pose_session(args, model, cad_from_target, camera, live_preview, preview
     if selection is not None:
         extra["selection_revision"] = selection[0]
     extra.update(tracking_statistics(recorder))
+    if args.profile_tracking:
+        import torch
+
+        extra["tracking_stage_timing_ms"] = {
+            name: {"samples": len(values), "p50": float(np.median(values)),
+                   "p95": float(np.percentile(values, 95)), "max": max(values)}
+            for name, values in sorted(recorder.stage_times_ms.items())}
+        extra["torch_cuda_peak_allocated_mib"] = torch.cuda.max_memory_allocated() / 2**20
+        extra["torch_cuda_peak_reserved_mib"] = torch.cuda.max_memory_reserved() / 2**20
     if live_preview:
         extra.update(live_preview.measurements())
     write_summary(args.output, build_summary(args, camera.metadata, recorder, extra=extra))
