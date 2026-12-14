@@ -21,6 +21,7 @@ class Recorder:
             self.axis_stabilizer = AxialGaugeStabilizer()
         self.stream = None
         self.times = deque(maxlen=600)
+        self.stage_times_ms = {}
         self.translations = deque(maxlen=600)
         self.tracked_poses = 0
         self.registrations = 0
@@ -39,7 +40,12 @@ class Recorder:
             self.stream.close()
             self.stream = None
 
-    def write_pose(self, pose, frame, device_ms, stage, elapsed_ms, validation=None, change=None):
+    def record_timings(self, timings_ms):
+        for name, elapsed_ms in timings_ms.items():
+            self.stage_times_ms.setdefault(name, deque(maxlen=600)).append(elapsed_ms)
+
+    def write_pose(self, pose, frame, device_ms, stage, elapsed_ms, validation=None, change=None,
+                   timings_ms=None):
         target_pose = np.asarray(pose, dtype=float) @ self.cad_from_target
         rotation = target_pose[:3, :3]
         if (not np.isfinite(target_pose).all() or target_pose[2, 3] <= 0
@@ -54,6 +60,8 @@ class Recorder:
             record = {"frame": frame, "device_time_ms": device_ms, "stage": stage,
                       "elapsed_ms": elapsed_ms, "validation": validation,
                       "change_from_confirmed": change, "T_camera_target_m": target_pose.tolist()}
+            if timings_ms is not None:
+                record["timings_ms"] = timings_ms
             if self.axis_stabilizer is not None:
                 record.update({
                     "T_camera_target_axis_stable_m": self.display_target_pose.tolist(),
