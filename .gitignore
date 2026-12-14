@@ -23,9 +23,7 @@ data/
 *.log
 OrbbecSDK.log.txt
 
-# TensorRT / ONNX 运行时二进制：在目标 GPU 上重建，不入库
-*.engine
-*.onnx
+
 
 # 目标机生成的引擎构建元数据
 assets/weights/pipe_yolo/models/*.json
