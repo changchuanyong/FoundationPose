@@ -3,7 +3,7 @@
   "detector": "yolo",
   "weights": "assets/weights/pipe_yolo/models/best_fp16.engine",
   "class_id": 3,
-  "class_name": "dn75*50mm-U004",
+  "class_name": "中财PVC75*50斜三通",
   "mesh": "assets/mesh/cad/dn75x50mm-U004.PLY",
   "mesh_units": "mm",
   "geometry": "config/geometry/cad_dn75x50_u004_center_mm.json",

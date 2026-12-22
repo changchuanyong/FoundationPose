@@ -31,15 +31,24 @@ def _append(log, chunk):
 
 
 def _prune(directory):
-    logs = sorted(path for path in directory.iterdir()
-                  if LOG_NAME.fullmatch(path.name) and not path.is_symlink() and path.is_file())
+    logs = sorted(
+        path
+        for path in directory.iterdir()
+        if LOG_NAME.fullmatch(path.name) and not path.is_symlink() and path.is_file()
+    )
     for path in logs[:-KEEP_LOGS]:
         path.unlink(missing_ok=True)
 
 
 def _run(command, env, log):
-    with subprocess.Popen(command, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-                          env=env, start_new_session=os.name == "posix") as child:
+    with subprocess.Popen(
+        command,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+        env=env,
+        start_new_session=os.name == "posix",
+    ) as child:
+
         def forward(signum, _frame):
             try:
                 if os.name == "posix":

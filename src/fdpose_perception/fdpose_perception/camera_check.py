@@ -25,9 +25,17 @@ def main():
             stamps.append(stamp_ms)
         if not any(counts) or not np.all(np.diff(stamps) > 0):
             raise RuntimeError("No valid depth or non-increasing image timestamps")
-        print(json.dumps({**camera.metadata, "pairs": len(counts),
-                          "fps_from_color_stamps": 9000 / (stamps[-1] - stamps[0]),
-                          "valid_depth_pixels_last_frame": counts[-1]}, indent=2))
+        print(
+            json.dumps(
+                {
+                    **camera.metadata,
+                    "pairs": len(counts),
+                    "fps_from_color_stamps": 9000 / (stamps[-1] - stamps[0]),
+                    "valid_depth_pixels_last_frame": counts[-1],
+                },
+                indent=2,
+            )
+        )
 
 
 if __name__ == "__main__":

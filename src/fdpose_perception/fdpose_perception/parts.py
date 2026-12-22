@@ -31,16 +31,21 @@ def validate_engine(path, *, expected_sha256=None, require_manifest=False):
         if not isinstance(metadata, dict):
             raise ValueError(f"Invalid TensorRT build record: {manifest}")
         expected_sha256 = metadata.get("engine_sha256")
-        if (not isinstance(expected_sha256, str) or len(expected_sha256) != 64
-                or any(char not in "0123456789abcdef" for char in expected_sha256)):
+        if (
+            not isinstance(expected_sha256, str)
+            or len(expected_sha256) != 64
+            or any(char not in "0123456789abcdef" for char in expected_sha256)
+        ):
             raise ValueError(f"Invalid engine_sha256 in {manifest}")
     elif require_manifest:
         raise FileNotFoundError(f"TensorRT build record missing: {manifest}. Rebuild the engine.")
     if expected_sha256 is not None:
         actual = sha256_file(path)
         if actual != expected_sha256:
-            raise ValueError(f"TensorRT engine checksum mismatch: {path}. "
-                             f"Expected {expected_sha256}, got {actual}.")
+            raise ValueError(
+                f"TensorRT engine checksum mismatch: {path}. "
+                f"Expected {expected_sha256}, got {actual}."
+            )
 
 
 def load_part(root, name):

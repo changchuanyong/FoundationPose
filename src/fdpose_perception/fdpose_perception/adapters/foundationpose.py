@@ -9,9 +9,13 @@ def render_depth(estimator, K, depth):
 
     with torch.inference_mode():
         _, rendered, _ = nvdiffrast_render(
-            K=K, H=depth.shape[0], W=depth.shape[1],
-            ob_in_cams=estimator.pose_last.reshape(1, 4, 4), glctx=estimator.glctx,
-            mesh_tensors=estimator.mesh_tensors, output_size=depth.shape,
+            K=K,
+            H=depth.shape[0],
+            W=depth.shape[1],
+            ob_in_cams=estimator.pose_last.reshape(1, 4, 4),
+            glctx=estimator.glctx,
+            mesh_tensors=estimator.mesh_tensors,
+            output_size=depth.shape,
         )
     return rendered[0].detach().cpu().numpy()
 
@@ -21,8 +25,16 @@ def make_validate(corners, estimator, default_K):
 
     def validate(pose, detection_box, measured_depth, evaluation_K=None):
         evaluation_K = default_K if evaluation_K is None else evaluation_K
-        return validate_pose(corners, pose, detection_box, measured_depth, evaluation_K,
-                             partial(render_depth, estimator), depth_alignment)
+        return validate_pose(
+            corners,
+            pose,
+            detection_box,
+            measured_depth,
+            evaluation_K,
+            partial(render_depth, estimator),
+            depth_alignment,
+        )
+
     return validate
 
 

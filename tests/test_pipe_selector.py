@@ -1,5 +1,6 @@
 """Eight-class selector regression tests; no camera, GPU, or engine required."""
 
+import json
 import multiprocessing as mp
 import sys
 import unittest
@@ -11,21 +12,60 @@ from unittest.mock import Mock, patch
 import numpy as np
 
 ROOT = Path(__file__).resolve().parents[1]
-sys.path.insert(0, str(ROOT / 'src/fdpose_perception'))
+sys.path.insert(0, str(ROOT / "src/fdpose_perception"))
 from fdpose_perception.adapters.pipe_yolo import PipeYoloDetector
+from fdpose_perception.live_pose import parse_args
 from fdpose_perception.pipe_catalog import load_catalog, load_mesh_file
 from fdpose_perception.preview import _read_selection, _set_selection
+from fdpose_perception.recording import Recorder
 
-CLASSES = ROOT / 'assets/weights/pipe_yolo/classes.txt'
-PARTS = ROOT / 'config/parts'
+CLASSES = ROOT / "assets/weights/pipe_yolo/classes.txt"
+PARTS = ROOT / "config/parts"
 
 
 class PipeSelectorTests(unittest.TestCase):
+    def test_chinese_cli_targets_resolve_to_original_mesh_profiles(self):
+        expected_parts = (
+            "dn50_u031",
+            "dn50_u014",
+            "dn50_u010",
+            "dn75x50_u004",
+            "dn110_u031",
+            "dn110_u009",
+            "dn110_u033",
+            "dn110_u030",
+        )
+        meta = ROOT / "models/convnext_zhongcai_3061_fp16.json"
+        names = json.loads(meta.read_text(encoding="utf-8"))["classes"]
+        self.assertEqual(names, (ROOT / "classes.txt").read_text(encoding="utf-8").splitlines())
+        self.assertEqual(names, CLASSES.read_text(encoding="utf-8").splitlines())
+        with patch("fdpose_perception.live_pose.validate_inputs"):
+            for class_id, (name, part) in enumerate(zip(names, expected_parts, strict=True)):
+                with self.subTest(target=name):
+                    args = parse_args(["--serial", "test", "--target", name])
+                    self.assertEqual(
+                        (args.class_id, args.class_name, args.part), (class_id, name, part)
+                    )
+
+    def test_export_keeps_the_chinese_class_name(self):
+        with TemporaryDirectory() as tmp:
+            recorder = Recorder(tmp, np.eye(4), class_name="中财PVC110直接")
+            pose = np.eye(4)
+            pose[2, 3] = 1
+            recorder.open()
+            try:
+                recorder.write_pose(pose, 1, 0, "register", 1)
+            finally:
+                recorder.close()
+            output = (Path(tmp) / "poses.jsonl").read_text(encoding="utf-8")
+            self.assertIn("中财PVC110直接", output)
+            self.assertEqual(json.loads(output)["class_name"], "中财PVC110直接")
+
     def test_catalog_matches_classes_and_loads_meshes(self):
         targets = load_catalog(CLASSES, PARTS, ROOT)
         self.assertEqual(len(targets), 8)
-        self.assertEqual(targets[3].name, 'dn75*50mm-U004')
-        self.assertEqual(targets[4].part, 'dn110_u031')
+        self.assertEqual(targets[3].name, "中财PVC75*50斜三通")
+        self.assertEqual(targets[4].part, "dn110_u031")
         for target in targets:
             with self.subTest(pipe=target.name):
                 mesh = load_mesh_file(target.mesh, target.units)
@@ -34,14 +74,14 @@ class PipeSelectorTests(unittest.TestCase):
 
     def test_bad_class_order_fails_early(self):
         with TemporaryDirectory() as tmp:
-            names = Path(tmp) / 'classes.txt'
-            names.write_text('\n'.join(reversed(CLASSES.read_text().splitlines())))
-            with self.assertRaisesRegex(ValueError, 'Class order mismatch'):
+            names = Path(tmp) / "classes.txt"
+            names.write_text("\n".join(reversed(CLASSES.read_text().splitlines())))
+            with self.assertRaisesRegex(ValueError, "Class order mismatch"):
                 load_catalog(names, PARTS, ROOT)
 
     def test_missing_part_profile_fails_early(self):
         with TemporaryDirectory() as tmp:
-            with self.assertRaisesRegex(ValueError, 'No part profile'):
+            with self.assertRaisesRegex(ValueError, "No part profile"):
                 load_catalog(CLASSES, tmp, ROOT)
 
     def test_select_class_reuses_one_engine(self):
@@ -52,10 +92,12 @@ class PipeSelectorTests(unittest.TestCase):
         targets = load_catalog(CLASSES, PARTS, ROOT)
         session = Mock()
         session.names = [target.name for target in targets]
-        session.get_inputs.return_value = [SimpleNamespace(name='rgb')]
+        session.get_inputs.return_value = [SimpleNamespace(name="rgb")]
         session.run.return_value = [raw]
-        with patch('fdpose_perception.adapters.pipe_trt_session.TensorRTSession', return_value=session) as ctor:
-            detector = PipeYoloDetector(Path('fake.engine'), 4)
+        with patch(
+            "fdpose_perception.adapters.pipe_trt_session.TensorRTSession", return_value=session
+        ) as ctor:
+            detector = PipeYoloDetector(Path("fake.engine"), 4)
             for target in targets:
                 detector.set_reference_box([0, 0, 1, 1])
                 detector.select_class(target.class_id)
@@ -63,16 +105,16 @@ class PipeSelectorTests(unittest.TestCase):
                 self.assertEqual(detector.last_candidates, [])
                 box, _, _ = detector.predict(np.zeros((640, 640, 3), dtype=np.uint8))
                 self.assertAlmostEqual(float((box[0] + box[2]) / 2), 100 + 50 * target.class_id)
-                self.assertEqual(detector.last_candidates[0]['class_name'], target.name)
+                self.assertEqual(detector.last_candidates[0]["class_name"], target.name)
             ctor.assert_called_once()
 
     def test_reselection_roundtrip_gets_new_revision(self):
-        selection = mp.get_context('spawn').Array('q', [0, 4])
+        selection = mp.get_context("spawn").Array("q", [0, 4])
         self.assertFalse(_set_selection(selection, 4))
         _set_selection(selection, 3)
         _set_selection(selection, 4)
         self.assertEqual(_read_selection(selection), (2, 4))
 
 
-if __name__ == '__main__':
+if __name__ == "__main__":
     unittest.main()

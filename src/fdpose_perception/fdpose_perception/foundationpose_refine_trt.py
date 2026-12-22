@@ -1,4 +1,4 @@
-﻿from pathlib import Path
+from pathlib import Path
 import os
 import torch
 
@@ -22,12 +22,17 @@ class FoundationPoseRefineTRT:
         self.stream = torch.cuda.Stream(device=0)
         if self.context is None:
             raise RuntimeError("Could not create FoundationPose refine TensorRT context")
-        self.input_names = [self.engine.get_tensor_name(i) for i in range(self.engine.num_io_tensors)
-                            if self.engine.get_tensor_mode(self.engine.get_tensor_name(i))
-                            == trt.TensorIOMode.INPUT]
-        self.output_names = [self.engine.get_tensor_name(i) for i in range(self.engine.num_io_tensors)
-                             if self.engine.get_tensor_mode(self.engine.get_tensor_name(i))
-                             == trt.TensorIOMode.OUTPUT]
+        self.input_names = [
+            self.engine.get_tensor_name(i)
+            for i in range(self.engine.num_io_tensors)
+            if self.engine.get_tensor_mode(self.engine.get_tensor_name(i)) == trt.TensorIOMode.INPUT
+        ]
+        self.output_names = [
+            self.engine.get_tensor_name(i)
+            for i in range(self.engine.num_io_tensors)
+            if self.engine.get_tensor_mode(self.engine.get_tensor_name(i))
+            == trt.TensorIOMode.OUTPUT
+        ]
         if len(self.input_names) != 2 or len(self.output_names) != 2:
             raise ValueError("Refine engine must have two inputs (A,B) and two outputs (trans,rot)")
         self.input_names.sort()
@@ -55,19 +60,26 @@ class FoundationPoseRefineTRT:
                 self.max_batch = max(self.max_batch or 0, int(maximum[0]))
             else:
                 self.max_batch = max(self.max_batch or 0, int(shape[0]))
-        self.input_dtypes = {name: torch.from_numpy(
-            __import__("numpy").empty((), dtype=trt.nptype(self.engine.get_tensor_dtype(name)))).dtype
-                             for name in self.input_names}
-        self.output_dtypes = {key: torch.from_numpy(
-            __import__("numpy").empty((), dtype=trt.nptype(
-                self.engine.get_tensor_dtype(name)))).dtype
-                              for key, name in self.output_by_key.items()}
+        self.input_dtypes = {
+            name: torch.from_numpy(
+                __import__("numpy").empty((), dtype=trt.nptype(self.engine.get_tensor_dtype(name)))
+            ).dtype
+            for name in self.input_names
+        }
+        self.output_dtypes = {
+            key: torch.from_numpy(
+                __import__("numpy").empty((), dtype=trt.nptype(self.engine.get_tensor_dtype(name)))
+            ).dtype
+            for key, name in self.output_by_key.items()
+        }
         logging_path = os.environ.get("FDPOSE_REFINE_ENGINE", str(path))
         print(f"FoundationPose refiner: TensorRT engine {logging_path}", flush=True)
 
     def __call__(self, A, B):
         if A.shape != B.shape or A.ndim != 4:
-            raise ValueError(f"Refiner expects matching NCHW A/B tensors, got {A.shape} and {B.shape}")
+            raise ValueError(
+                f"Refiner expects matching NCHW A/B tensors, got {A.shape} and {B.shape}"
+            )
         outputs = {"trans": [], "rot": []}
         caller_stream = torch.cuda.current_stream(A.device)
         self.stream.wait_stream(caller_stream)
@@ -75,11 +87,15 @@ class FoundationPoseRefineTRT:
         B.record_stream(self.stream)
         with torch.cuda.stream(self.stream):
             for start in range(0, A.shape[0], self.max_batch):
-                inputs = {"A": A[start:start + self.max_batch].to(self.input_dtypes["A"]).contiguous(),
-                          "B": B[start:start + self.max_batch].to(self.input_dtypes["B"]).contiguous()}
+                inputs = {
+                    "A": A[start : start + self.max_batch].to(self.input_dtypes["A"]).contiguous(),
+                    "B": B[start : start + self.max_batch].to(self.input_dtypes["B"]).contiguous(),
+                }
                 for name, tensor in inputs.items():
                     if not self.context.set_input_shape(name, tuple(tensor.shape)):
-                        raise RuntimeError(f"TensorRT rejected shape for {name}: {tuple(tensor.shape)}")
+                        raise RuntimeError(
+                            f"TensorRT rejected shape for {name}: {tuple(tensor.shape)}"
+                        )
                     if not self.context.set_tensor_address(name, tensor.data_ptr()):
                         raise RuntimeError(f"TensorRT could not bind input {name}")
                 chunk_outputs = {}

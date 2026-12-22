@@ -31,7 +31,9 @@ def replace_file(path, data):
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--onnx", type=Path, default=MODEL_DIR / "best_fp32.onnx")
-    parser.add_argument("--output", type=Path, help="engine path; defaults to best_<precision>.engine beside ONNX")
+    parser.add_argument(
+        "--output", type=Path, help="engine path; defaults to best_<precision>.engine beside ONNX"
+    )
     parser.add_argument("--precision", choices=("fp16", "fp32"), default="fp16")
     args = parser.parse_args(argv)
     output = args.output or args.onnx.with_name(f"best_{args.precision}.engine")
@@ -46,7 +48,9 @@ def main(argv=None):
     network = builder.create_network()
     onnx_parser = trt.OnnxParser(network, logger)
     if not onnx_parser.parse(source):
-        errors = "\n".join(str(onnx_parser.get_error(index)) for index in range(onnx_parser.num_errors))
+        errors = "\n".join(
+            str(onnx_parser.get_error(index)) for index in range(onnx_parser.num_errors)
+        )
         raise RuntimeError(f"Cannot parse ONNX model {args.onnx}\n{errors}")
     if network.num_inputs != 1 or network.num_outputs != 1:
         raise ValueError("Expected one input and one output")
@@ -71,7 +75,9 @@ def main(argv=None):
     engine = bytes(serialized)
     source_path = args.onnx.resolve()
     metadata = {
-        "source_onnx": str(source_path.relative_to(ROOT) if source_path.is_relative_to(ROOT) else source_path),
+        "source_onnx": str(
+            source_path.relative_to(ROOT) if source_path.is_relative_to(ROOT) else source_path
+        ),
         "onnx_sha256": hashlib.sha256(source).hexdigest(),
         "engine_sha256": hashlib.sha256(engine).hexdigest(),
         "tensorrt": trt.__version__,
@@ -84,7 +90,9 @@ def main(argv=None):
     }
     output.parent.mkdir(parents=True, exist_ok=True)
     replace_file(output, engine)
-    replace_file(output.with_suffix(".json"), (json.dumps(metadata, indent=2) + "\n").encode("utf-8"))
+    replace_file(
+        output.with_suffix(".json"), (json.dumps(metadata, indent=2) + "\n").encode("utf-8")
+    )
     print(json.dumps({"engine": str(output), **metadata}, indent=2))
 
 

@@ -8,16 +8,26 @@ import numpy as np
 
 
 class Recorder:
-    def __init__(self, output, cad_from_target, publish=None,
-                 orientation_mode="raw", publish_axis=None):
+    def __init__(
+        self,
+        output,
+        cad_from_target,
+        publish=None,
+        orientation_mode="raw",
+        publish_axis=None,
+        *,
+        class_name=None,
+    ):
         self.output = Path(output) if output is not None else None
         self.cad_from_target = cad_from_target
         self.publish = publish
         self.publish_axis = publish_axis
+        self.class_name = class_name
         self.display_target_pose = None
         self.axis_stabilizer = None
         if orientation_mode == "axis-stable":
             from fdpose_perception.axis_stable import AxialGaugeStabilizer
+
             self.axis_stabilizer = AxialGaugeStabilizer()
         self.stream = None
         self.times = deque(maxlen=600)
@@ -44,33 +54,56 @@ class Recorder:
         for name, elapsed_ms in timings_ms.items():
             self.stage_times_ms.setdefault(name, deque(maxlen=600)).append(elapsed_ms)
 
-    def write_pose(self, pose, frame, device_ms, stage, elapsed_ms, validation=None, change=None,
-                   timings_ms=None):
+    def write_pose(
+        self,
+        pose,
+        frame,
+        device_ms,
+        stage,
+        elapsed_ms,
+        validation=None,
+        change=None,
+        timings_ms=None,
+    ):
         target_pose = np.asarray(pose, dtype=float) @ self.cad_from_target
         rotation = target_pose[:3, :3]
-        if (not np.isfinite(target_pose).all() or target_pose[2, 3] <= 0
-                or not np.allclose(rotation.T @ rotation, np.eye(3), atol=1e-3)
-                or abs(np.linalg.det(rotation) - 1) > 1e-3):
+        if (
+            not np.isfinite(target_pose).all()
+            or target_pose[2, 3] <= 0
+            or not np.allclose(rotation.T @ rotation, np.eye(3), atol=1e-3)
+            or abs(np.linalg.det(rotation) - 1) > 1e-3
+        ):
             raise RuntimeError("FoundationPose returned an invalid rigid transform")
         self.display_target_pose = target_pose.copy()
         if self.axis_stabilizer is not None:
             self.display_target_pose = self.axis_stabilizer.update(
-                target_pose, reset=stage == "register")
+                target_pose, reset=stage == "register"
+            )
         if self.stream is not None:
-            record = {"frame": frame, "device_time_ms": device_ms, "stage": stage,
-                      "elapsed_ms": elapsed_ms, "validation": validation,
-                      "change_from_confirmed": change, "T_camera_target_m": target_pose.tolist()}
+            record = {
+                "frame": frame,
+                "device_time_ms": device_ms,
+                "stage": stage,
+                "elapsed_ms": elapsed_ms,
+                "validation": validation,
+                "change_from_confirmed": change,
+                "T_camera_target_m": target_pose.tolist(),
+            }
+            if self.class_name is not None:
+                record["class_name"] = self.class_name
             if timings_ms is not None:
                 record["timings_ms"] = timings_ms
             if self.axis_stabilizer is not None:
-                record.update({
-                    "T_camera_target_axis_stable_m": self.display_target_pose.tolist(),
-                    "tube_axis_camera": self.display_target_pose[:3, 2].tolist(),
-                    "axial_angle_observed": False,
-                    "axis_stable_reference_reset": stage == "register",
-                    "orientation_mode": "axis-stable",
-                })
-            self.stream.write(json.dumps(record, allow_nan=False) + "\n")
+                record.update(
+                    {
+                        "T_camera_target_axis_stable_m": self.display_target_pose.tolist(),
+                        "tube_axis_camera": self.display_target_pose[:3, 2].tolist(),
+                        "axial_angle_observed": False,
+                        "axis_stable_reference_reset": stage == "register",
+                        "orientation_mode": "axis-stable",
+                    }
+                )
+            self.stream.write(json.dumps(record, allow_nan=False, ensure_ascii=False) + "\n")
             self.stream.flush()
         if self.publish is not None:
             self.publish(target_pose)
@@ -80,4 +113,4 @@ class Recorder:
 
 
 def write_json(path, value):
-    Path(path).write_text(json.dumps(value, indent=2) + "\n", encoding="utf-8")
+    Path(path).write_text(json.dumps(value, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")

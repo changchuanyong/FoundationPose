@@ -1,4 +1,5 @@
 """User-prompted SAM2 pipe segmentation; no charger-specific detector."""
+
 import numpy as np
 
 
@@ -10,7 +11,7 @@ def choose_roi(bgr, read_bgr=None):
     window = tk.Tk()
     window.title("Pipe: drag a tight box around ONE pipe; Enter accepts; Esc cancels")
     scale = min(1.0, 1100 / width, 750 / height)
-    image = Image.fromarray(bgr[:, :, ::-1]).resize((round(width*scale), round(height*scale)))
+    image = Image.fromarray(bgr[:, :, ::-1]).resize((round(width * scale), round(height * scale)))
     photo = ImageTk.PhotoImage(image)
     canvas = tk.Canvas(window, width=image.width, height=image.height)
     canvas.pack()
@@ -22,8 +23,9 @@ def choose_roi(bgr, read_bgr=None):
         state["start"] = (event.x, event.y)
         if "rect" in state:
             canvas.delete(state["rect"])
-        state["rect"] = canvas.create_rectangle(event.x, event.y, event.x, event.y,
-                                                 outline="yellow", width=2)
+        state["rect"] = canvas.create_rectangle(
+            event.x, event.y, event.x, event.y, outline="yellow", width=2
+        )
 
     def move(event):
         if "start" in state:
@@ -37,7 +39,7 @@ def choose_roi(bgr, read_bgr=None):
         x0, x1 = sorted((x0 / image.width, x1 / image.width))
         y0, y1 = sorted((y0 / image.height, y1 / image.height))
         box = np.clip([x0, y0, x1, y1], 0, 1)
-        if (box[2]-box[0])*width >= 10 and (box[3]-box[1])*height >= 10:
+        if (box[2] - box[0]) * width >= 10 and (box[3] - box[1]) * height >= 10:
             result.extend(box.tolist())
             window.destroy()
 
@@ -45,6 +47,7 @@ def choose_roi(bgr, read_bgr=None):
     canvas.bind("<B1-Motion>", move)
     window.bind("<Return>", accept)
     window.bind("<Escape>", lambda _: window.destroy())
+
     def refresh():
         nonlocal photo
         if read_bgr is not None:
@@ -76,5 +79,5 @@ class PipeRoiDetector:
         if score < confidence or np.count_nonzero(mask) < 128:
             return None
         ys, xs = np.nonzero(mask)
-        mask_box = np.array([xs.min(), ys.min(), xs.max()+1, ys.max()+1], dtype=float)
+        mask_box = np.array([xs.min(), ys.min(), xs.max() + 1, ys.max() + 1], dtype=float)
         return mask_box, float(score), mask

@@ -3,7 +3,7 @@
   "detector": "yolo",
   "weights": "assets/weights/pipe_yolo/models/best_fp16.engine",
   "class_id": 6,
-  "class_name": "dn110mm-U033",
+  "class_name": "中财PVC110弯头",
   "mesh": "assets/mesh/cad/dn110mm-U033.PLY",
   "mesh_units": "mm",
   "geometry": "config/geometry/cad_dn110_u033_center_mm.json",

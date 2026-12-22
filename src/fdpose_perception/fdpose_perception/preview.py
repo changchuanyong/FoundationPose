@@ -16,8 +16,11 @@ class _TkView:
 
         self.root = tk.Tk()
         self.root.title(title)
-        self.label = tk.Label(self.root, text=waiting, compound="top") if waiting is not None \
+        self.label = (
+            tk.Label(self.root, text=waiting, compound="top")
+            if waiting is not None
             else tk.Label(self.root)
+        )
         self.label.pack()
         self._Image = Image
         self._PhotoImage = ImageTk.PhotoImage
@@ -64,9 +67,7 @@ def _display(title, updates, stopped, stats, selection, names):
         row = ttk.Frame(view.root, padding=(8, 6))
         row.pack(side="top", fill="x", before=view.label)
         ttk.Label(row, text="管件类别 / Pipe type").pack(side="left", padx=(0, 8))
-        selector = ttk.Combobox(row, state="readonly",
-                                values=[f"{index} | {name}" for index, name in enumerate(names)],
-                                width=23)
+        selector = ttk.Combobox(row, state="readonly", values=names, width=23)
         selector.current(_read_selection(selection)[1])
         selector.pack(side="left")
         ttk.Label(row, text="黄色：YOLO 2D 框    彩色轴：FoundationPose").pack(side="left", padx=12)
@@ -94,26 +95,31 @@ def _display(title, updates, stopped, stats, selection, names):
             with stats.get_lock():
                 stats[0] += 1
                 stats[1] = now - first
+    except KeyboardInterrupt:
+        stopped.set()
     finally:
         view.destroy()
 
 
 class GeminiPreview:
     def __init__(self, title, *, names=(), initial_class=0):
-        ctx = mp.get_context('spawn')  # Do not fork the initialized CUDA runtime.
+        ctx = mp.get_context("spawn")  # Do not fork the initialized CUDA runtime.
         self.updates = ctx.Queue(maxsize=1)
         self.stop = ctx.Event()
-        self.stats = ctx.Array('d', 2)
-        self.selection = ctx.Array('q', [0, initial_class]) if names else None
-        self.process = ctx.Process(target=_display, daemon=True,
-                                   args=(title, self.updates, self.stop, self.stats, self.selection, names))
+        self.stats = ctx.Array("d", 2)
+        self.selection = ctx.Array("q", [0, initial_class]) if names else None
+        self.process = ctx.Process(
+            target=_display,
+            daemon=True,
+            args=(title, self.updates, self.stop, self.stats, self.selection, names),
+        )
         self.process.start()
         self.source = None
 
     @property
     def closed(self):
         if self.process.exitcode not in (None, 0):
-            raise RuntimeError(f'Gemini preview exited with status {self.process.exitcode}')
+            raise RuntimeError(f"Gemini preview exited with status {self.process.exitcode}")
         return self.stop.is_set()
 
     def selected(self):
@@ -123,7 +129,7 @@ class GeminiPreview:
         if self.closed or target != self.selected():
             return False
         number, timestamp = self.source
-        caption = f'{status}\nSource frame {number} | ROS {timestamp / 1000:.3f} s'
+        caption = f"{status}\nSource frame {number} | ROS {timestamp / 1000:.3f} s"
         try:
             self.updates.put_nowait((target, caption, cv2.cvtColor(bgr, cv2.COLOR_BGR2RGB)))
         except Full:
@@ -133,8 +139,11 @@ class GeminiPreview:
     def measurements(self):
         with self.stats.get_lock():
             count, seconds = self.stats[:]
-        return {'preview_frames': int(count), 'preview_duration_s': seconds,
-                'preview_fps': (count - 1) / seconds if seconds > 0 else None}
+        return {
+            "preview_frames": int(count),
+            "preview_duration_s": seconds,
+            "preview_fps": (count - 1) / seconds if seconds > 0 else None,
+        }
 
     def close(self):
         self.stop.set()

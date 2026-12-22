@@ -36,14 +36,20 @@ def load_catalog(classes_path, parts_dir, root):
         candidates.sort(key=lambda item: ("_cad" in item[0], item[0]))
         part, profile = candidates[0]
         if profile.get("class_id") != class_id:
-            raise ValueError(f"Class order mismatch: {name} is class {profile.get('class_id')} "
-                             f"in {part}.json, expected {class_id}")
-        targets.append(PipeTarget(
-            class_id, name, part,
-            Path(root) / profile["mesh"],
-            Path(root) / profile["geometry"],
-            profile["mesh_units"],
-        ))
+            raise ValueError(
+                f"Class order mismatch: {name} is class {profile.get('class_id')} "
+                f"in {part}.json, expected {class_id}"
+            )
+        targets.append(
+            PipeTarget(
+                class_id,
+                name,
+                part,
+                Path(root) / profile["mesh"],
+                Path(root) / profile["geometry"],
+                profile["mesh_units"],
+            )
+        )
     if len(targets) != 8:
         raise ValueError(f"Expected 8 pipe classes, got {len(targets)}")
     for target in targets:

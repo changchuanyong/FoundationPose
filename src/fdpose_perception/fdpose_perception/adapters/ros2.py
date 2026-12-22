@@ -18,8 +18,9 @@ def rotation_matrix_to_quaternion(rotation):
         index = int(np.argmax(diagonal))
         next_index = (index + 1) % 3
         last_index = (index + 2) % 3
-        scale = 2.0 * np.sqrt(max(1.0 + diagonal[index] - diagonal[next_index]
-                                  - diagonal[last_index], 0.0))
+        scale = 2.0 * np.sqrt(
+            max(1.0 + diagonal[index] - diagonal[next_index] - diagonal[last_index], 0.0)
+        )
         values = [0.0, 0.0, 0.0]
         values[index] = 0.25 * scale
         values[next_index] = (matrix[next_index, index] + matrix[index, next_index]) / scale
@@ -37,9 +38,12 @@ def fill_pose_stamped(message, pose, stamp_ns, frame_id):
     message.pose.position.x = float(pose[0, 3])
     message.pose.position.y = float(pose[1, 3])
     message.pose.position.z = float(pose[2, 3])
-    message.pose.orientation.x, message.pose.orientation.y, \
-        message.pose.orientation.z, message.pose.orientation.w = \
-        rotation_matrix_to_quaternion(pose[:3, :3])
+    (
+        message.pose.orientation.x,
+        message.pose.orientation.y,
+        message.pose.orientation.z,
+        message.pose.orientation.w,
+    ) = rotation_matrix_to_quaternion(pose[:3, :3])
     return message
 
 
