@@ -13,6 +13,7 @@ from tempfile import TemporaryDirectory
 import time
 from types import SimpleNamespace
 
+import cv2
 import numpy as np
 
 CODE_ROOT = Path(__file__).resolve().parents[3]
@@ -32,7 +33,11 @@ from fdpose_perception.tracking import (
 )
 from fdpose_perception.parts import load_part, validate_engine
 from fdpose_perception.pipe_catalog import load_catalog, load_mesh_file, load_pipe_mesh
-from fdpose_perception.preview import make_preview
+from fdpose_perception.preview import (
+    CameraPreviewWorker,
+    PreviewOverlayState,
+    make_preview,
+)
 from fdpose_perception.recording import Recorder, write_json
 
 
@@ -108,7 +113,10 @@ def add_common_args(parser, root):
         "--sam2-checkpoint", type=Path, default=root / "assets/weights/sam2.1_hiera_small.pt"
     )
     parser.add_argument("--camera-namespace", default="/gemini", help="ROS 2 namespace for Orbbec")
-    parser.add_argument("--serial", help="Expected camera serial number")
+    parser.add_argument(
+        "--serial",
+        help="Expected camera serial number (optional; accepts any Gemini 335L/336L)",
+    )
     parser.add_argument(
         "--output", type=Path, help="Export pose JSONL and summaries to a new directory"
     )
@@ -431,6 +439,30 @@ def write_summary(output, summary):
     print(json.dumps(summary, ensure_ascii=False), flush=True)
 
 
+def compose_latest_rgb(rgb, overlay):
+    """Draw the newest pose snapshot on the newest RGB frame.
+
+    The preview worker calls this function outside the FoundationPose tracking
+    loop.  The payload contains only copied CPU-side geometry and never invokes
+    pose registration or depth validation.
+    """
+    if overlay is None or not overlay.visible or not isinstance(overlay.payload, dict):
+        return rgb
+    payload = overlay.payload
+    try:
+        bgr = cv2.cvtColor(np.ascontiguousarray(rgb), cv2.COLOR_RGB2BGR)
+        bgr = draw_pose(
+            np.asarray(payload["K"], dtype=float),
+            bgr,
+            np.asarray(payload["cad_pose"], dtype=float),
+            np.asarray(payload["target_pose"], dtype=float),
+            np.asarray(payload["mesh_bounds"], dtype=float),
+        )
+        return cv2.cvtColor(bgr, cv2.COLOR_BGR2RGB)
+    except Exception:
+        return rgb
+
+
 def parse_args(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     add_common_args(parser, ROOT)
@@ -475,8 +507,6 @@ def parse_args(argv=None):
         args.part = target.part
     if args.part is None:
         args.part = os.environ.get("FDPOSE_PART") or "dn110_u031"
-    if not args.serial:
-        parser.error("the following argument is required: --serial")
     resolve_part(parser, args)
     args.pipe_targets = ()
     if args.ros_axis_pose_topic:
@@ -534,9 +564,21 @@ def parse_args(argv=None):
 
 
 def run_pose_session(
-    args, model, cad_from_target, camera, live_preview, preview, stack, *, selection=None
+    args,
+    model,
+    cad_from_target,
+    camera,
+    live_preview,
+    preview,
+    stack,
+    *,
+    selection=None,
+    overlay_state=None,
 ):
     target_name = getattr(args, "class_name", "dn110mm-U031")
+
+    if overlay_state is not None:
+        overlay_state.clear()
 
     def closed():
         return bool(
@@ -545,6 +587,10 @@ def run_pose_session(
         )
 
     def present(bgr, status):
+        display_status = f"{target_name} | {status}" if selection is not None else status
+        if overlay_state is not None:
+            overlay_state.update(status=display_status, target=selection)
+            return not closed()
         if selection is not None:
             return live_preview.present(bgr, f"{target_name} | {status}", target=selection)
         return preview.present(bgr, status) if preview else True
@@ -584,6 +630,8 @@ def run_pose_session(
             except RGBDTimeout as exc:
                 timeout_count[0] += 1
                 interrupted = True
+                if overlay_state is not None:
+                    overlay_state.clear("Camera stream interrupted | waiting for synchronized RGB-D")
                 print(
                     json.dumps(
                         {
@@ -664,6 +712,18 @@ def run_pose_session(
         if args.orientation_mode == "axis-stable" and recorder.display_target_pose is not None:
             target_pose = recorder.display_target_pose
             cad_pose = target_pose @ np.linalg.inv(cad_from_target)
+        if overlay_state is not None:
+            overlay_state.update(
+                target=selection,
+                visible=True,
+                payload={
+                    "K": np.asarray(K, dtype=float).copy(),
+                    "cad_pose": np.asarray(cad_pose, dtype=float).copy(),
+                    "target_pose": np.asarray(target_pose, dtype=float).copy(),
+                    "mesh_bounds": np.asarray(model.mesh.bounds, dtype=float).copy(),
+                },
+            )
+            return bgr
         return draw_pose(K, bgr, cad_pose, target_pose, model.mesh.bounds)
 
     def present_output(bgr, status):
@@ -699,14 +759,23 @@ def run_pose_session(
         detector_grace_s=args.detector_grace_s if args.detector == "yolo" else 0,
         check_period_s=args.detector_check_period,
     )
+    def emit_event(obj):
+        if overlay_state is not None and obj.get("event") in {
+            "tracking_lost",
+            "tracking_reset_after_camera_gap",
+            "registration_rejected",
+        }:
+            overlay_state.clear(obj.get("event", "FoundationPose pose unavailable"))
+        print(
+            json.dumps({"class_name": target_name, **obj} if selection is not None else obj),
+            flush=True,
+        )
+
     ui = SimpleNamespace(
         read_frame=read_frame,
         consume_stream_gap=consume_stream_gap,
         present=present_output,
-        emit=lambda obj: print(
-            json.dumps({"class_name": target_name, **obj} if selection is not None else obj),
-            flush=True,
-        ),
+        emit=emit_event,
         log=lambda msg: print(msg, flush=True),
         draw=draw_output,
         interactive=bool(preview),
@@ -773,13 +842,34 @@ def main():
         )
         if preview:
             stack.callback(preview.close)
+        overlay_state = PreviewOverlayState() if live_preview is not None else None
+        preview_worker = None
+        if live_preview is not None and camera.latest_color is not None:
+            preview_worker = CameraPreviewWorker(
+                camera,
+                live_preview,
+                overlay_state,
+                target_provider=live_preview.selected,
+                compose=compose_latest_rgb,
+                fps=30.0,
+            ).start()
+            stack.callback(preview_worker.close)
         print(json.dumps(camera.metadata), flush=True)
         if args.output is not None:
             args.output.mkdir(parents=True, exist_ok=False)
         if not args.pipe_targets:
             cad_from_target = load_cad_from_target(args.geometry)
             model = bootstrap(args, ROOT, scratch)
-            run_pose_session(args, model, cad_from_target, camera, live_preview, preview, stack)
+            run_pose_session(
+                args,
+                model,
+                cad_from_target,
+                camera,
+                live_preview,
+                preview,
+                stack,
+                overlay_state=overlay_state,
+            )
             return
 
         switches = None
@@ -824,6 +914,7 @@ def main():
                 preview,
                 stack,
                 selection=selection,
+                overlay_state=overlay_state,
             )
             if preview.selected() == selection:
                 break

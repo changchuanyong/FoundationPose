@@ -84,6 +84,18 @@ def decode_pair(color, depth, rectify=None):
     return rgb, z
 
 
+def decode_color(color, rectify=None):
+    """Decode one color ROS image for the non-blocking display side channel."""
+    if color.encoding not in ("rgb8", "bgr8"):
+        raise RuntimeError(f"Expected RGB8/BGR8 color image, got {color.encoding}")
+    rgb = image_array(color, np.uint8, 3)
+    if color.encoding == "bgr8":
+        rgb = cv2.cvtColor(rgb, cv2.COLOR_BGR2RGB)
+    if rectify is not None:
+        rgb = cv2.remap(rgb, *rectify, cv2.INTER_LINEAR)
+    return rgb
+
+
 class PairBuffer:
     """Bounded timestamp queues tolerate interleaved ROS callback delivery.
 
@@ -139,7 +151,7 @@ class PairBuffer:
 class OrbbecRosSource:
     """Gemini RGB-D over ROS: verify the device, then pair color/depth in the color optical frame."""
 
-    def __init__(self, node, executor, serial, namespace="/gemini"):
+    def __init__(self, node, executor, serial=None, namespace="/gemini"):
         from orbbec_camera_msgs.srv import GetDeviceInfo
         from rclpy.qos import QoSProfile, ReliabilityPolicy
         from sensor_msgs.msg import CameraInfo, Image
@@ -158,11 +170,13 @@ class OrbbecRosSource:
         if response is None or not response.success:
             raise RuntimeError(f"Orbbec device info request failed under {namespace}")
         device = response.info
-        if (
-            device.serial_number != serial
-            or "gemini" not in device.name.lower()
-            or device.name.strip().upper().split()[-1] not in ("335L", "336L")
-        ):
+        camera_name = device.name.strip().upper()
+        if "GEMINI" not in camera_name or camera_name.split()[-1] not in ("335L", "336L"):
+            raise RuntimeError(
+                f"Unsupported Orbbec camera {device.name} {device.serial_number}; "
+                "expected Gemini 335L or 336L"
+            )
+        if serial and device.serial_number != serial:
             raise RuntimeError(
                 f"Unexpected Orbbec camera {device.name} {device.serial_number}, expected {serial}"
             )
@@ -170,6 +184,8 @@ class OrbbecRosSource:
         self._executor = executor
         self._buffer = PairBuffer()
         self._condition = threading.Condition()
+        self._latest_color_message = None
+        self._latest_color_revision = 0
         self._stop = threading.Event()
         self._spin_error = None
         # Existing Gemini drivers can publish SENSOR_DATA (BEST_EFFORT).
@@ -238,6 +254,13 @@ class OrbbecRosSource:
     def _receive_image(self, kind, message):
         with self._condition:
             self._buffer.push_image(kind, message)
+            if kind == "color":
+                # Keep a separate latest-only tap for the display.  The ROS
+                # message is immutable for our purposes and is never removed
+                # by PairBuffer.pop(), so a slow pose consumer cannot stall or
+                # starve the display path.
+                self._latest_color_message = message
+                self._latest_color_revision += 1
             self._condition.notify_all()
 
     def _receive_info(self, kind, message):
@@ -288,9 +311,41 @@ class OrbbecRosSource:
         self._frame_number += 1
         return rgb, meters, self._frame_number, stamp_ns(color) / 1_000_000
 
+    def read_latest_color(self, last_revision=0, timeout=0.1):
+        """Return the newest color frame without consuming an RGB-D pair.
+
+        ``last_revision`` is the revision previously returned by this method.
+        The method waits up to ``timeout`` seconds for a newer color message,
+        then returns ``None``.  Only the condition is held while selecting the
+        message.  ROS image decoding and rectification happen outside the lock
+        so the receiver thread remains responsive.
+        """
+        deadline = time.monotonic() + max(0.0, timeout)
+        with self._condition:
+            while (
+                self._latest_color_message is None
+                or self._latest_color_revision <= last_revision
+            ):
+                if self._spin_error is not None:
+                    raise RuntimeError("Orbbec ROS receiver failed") from self._spin_error
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    return None
+                self._condition.wait(timeout=remaining)
+            color = self._latest_color_message
+            revision = self._latest_color_revision
+
+        if (
+            (color.width, color.height, color.header.frame_id)
+            != (self._w, self._h, self._frame_id)
+        ):
+            raise RuntimeError("Orbbec color stream format changed; restart tracking")
+        rgb = decode_color(color, self._rectify)
+        return rgb, revision, stamp_ns(color) / 1_000_000
+
 
 @contextmanager
-def open_orbbec_ros(serial, namespace="/gemini"):
+def open_orbbec_ros(serial=None, namespace="/gemini"):
     try:
         import rclpy
         from rclpy.context import Context
@@ -311,4 +366,10 @@ def open_orbbec_ros(serial, namespace="/gemini"):
         stack.callback(executor.shutdown)
         source = OrbbecRosSource(node, executor, serial, namespace)
         stack.callback(source.close)
-        yield RGBDStream(source.K, source.metadata, source.read_frame, source.ros_stamp_ns)
+        yield RGBDStream(
+            source.K,
+            source.metadata,
+            source.read_frame,
+            source.ros_stamp_ns,
+            source.read_latest_color,
+        )
