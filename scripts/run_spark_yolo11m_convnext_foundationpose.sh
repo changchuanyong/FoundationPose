@@ -7,7 +7,7 @@ if [[ -r "$root/var/env.sh" ]]; then source "$root/var/env.sh"; fi
 
 # Spark's unified environment contains TensorRT, CUDA PyTorch and the ROS/Python ABI.
 python=${FDPOSE_PYTHON:-$HOME/robot_stack/envs/fdpose-unified/bin/python}
-serial=${ORBBEC_SERIAL:-CP2C5630002S}
+serial=${ORBBEC_SERIAL:-}
 width=${ORBBEC_WIDTH:-848}
 height=${ORBBEC_HEIGHT:-480}
 ros_distro=${ROS_DISTRO:-jazzy}
@@ -46,16 +46,17 @@ pose_args=(
   --classifier-threshold "$classifier_threshold"
   --yolo-confidence "$yolo_confidence"
   --edge-margin "$edge_margin"
-  --serial "$serial" --camera-namespace /gemini
+  --camera-namespace /gemini
   --output "$out/poses" --frames 0 "$@"
 )
 for option in "$@"; do
   case "$option" in
-    -h|--help|--list-targets|--check) exec "$python" -u -B "${pose_args[@]}" ;;
+    -h|--help|--list-targets|--check)
+      exec "$python" -u -B "${pose_args[@]}" --serial "${serial:-preflight}" ;;
   esac
 done
 printf '正在检查模型和目标参数…\n'
-"$python" -B "${pose_args[@]}" --check
+"$python" -B "${pose_args[@]}" --serial "${serial:-preflight}" --check
 printf '正在加载 ROS 2 / Orbbec 环境…\n'
 
 case "$ros_distro" in
@@ -121,6 +122,39 @@ probe_camera() {
   return "$probe_status"
 }
 
+# Without ORBBEC_SERIAL, pick the only connected Gemini 335L/336L.
+discover_serial() {
+  "$python" - 2>"$out/camera-discover.log" <<'PY' | tail -n 1
+import sys
+
+import pyorbbecsdk as ob
+
+ob.Context.set_logger_to_file(ob.OBLogLevel.NONE, "")
+context = ob.Context()
+devices = context.query_devices()
+supported = []
+for index in range(devices.get_count()):
+    info = devices.get_device_by_index(index).get_device_info()
+    name = info.get_name()
+    if "gemini" in name.lower() and name.upper().split()[-1] in ("335L", "336L"):
+        supported.append((name, info.get_serial_number()))
+if len(supported) != 1:
+    print(f"expected one Gemini 335L/336L, found {supported}", file=sys.stderr)
+    raise SystemExit(1)
+print(supported[0][1])
+PY
+}
+
+if [[ -z "$serial" ]]; then
+  printf '正在查找已连接的 Gemini 335L/336L…\n'
+  if ! serial=$(discover_serial) || [[ -z "$serial" ]]; then
+    echo "未找到可用的 Gemini 335L/336L 相机；请设置 ORBBEC_SERIAL。" >&2
+    cat "$out/camera-discover.log" >&2
+    exit 1
+  fi
+  printf '使用相机序列号 %s\n' "$serial"
+fi
+
 existing_domain=""
 if [[ "$camera_mode" != start ]]; then
   domains=("$ROS_DOMAIN_ID")
@@ -172,6 +206,8 @@ else
     exit 1
   fi
 fi
+
+pose_args+=(--serial "$serial")
 
 printf '正在读取 RGB-D 并加载 YOLO / ConvNeXt / FoundationPose…\n'
 printf '程序输出将同步显示并保存在 %s/var/log/。按 Ctrl+C 退出。\n' "$root"

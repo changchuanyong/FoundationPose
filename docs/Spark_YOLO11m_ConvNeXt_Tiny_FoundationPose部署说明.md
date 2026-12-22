@@ -74,7 +74,7 @@ cd /home/zentek/robot_stack/apps/yolo11_spark_deploy
 
 默认配置：
 
-- 相机序列号：`CP2C5630002S`
+- 相机序列号：自动选择当前连接的 Gemini 335L/336L（也可用 `ORBBEC_SERIAL` 显式指定）
 - ROS 发行版：`jazzy`
 - RGB-D：`848×480 @ 30 FPS`
 - 目标零件：`中财PVC110直接`，对应类别 ID `4`
@@ -103,7 +103,7 @@ cd /home/zentek/robot_stack/apps/yolo11_spark_deploy
 CLASSIFIER_THRESHOLD=0.75 \
 YOLO_CONFIDENCE=0.60 \
 EDGE_MARGIN=64 \
-ORBBEC_SERIAL=CP2C5630002S \
+ORBBEC_SERIAL=CP2166Y00090 \
 ORBBEC_WIDTH=848 ORBBEC_HEIGHT=480 \
 ./start_yolo11m_convnext_foundationpose.sh
 ```
@@ -113,7 +113,7 @@ ORBBEC_WIDTH=848 ORBBEC_HEIGHT=480 \
 - `YOLO_CONFIDENCE`：YOLO 生成候选框的最低置信度。
 - `CLASSIFIER_THRESHOLD`：ConvNeXt Top-1 分数下限。
 - `EDGE_MARGIN`：左右边缘排除宽度；设为 `0` 关闭左右边带规则。
-- `ORBBEC_SERIAL`：覆盖默认 Gemini 序列号。
+- `ORBBEC_SERIAL`：显式指定 Gemini 序列号；未设置时自动选择唯一连接的 Gemini 335L/336L，存在多台时需显式指定。
 - `FDPOSE_OUTPUT`：覆盖输出目录。
 
 FoundationPose 的其他参数可追加到脚本后面，例如：
