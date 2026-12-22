@@ -186,6 +186,7 @@ class OrbbecRosSource:
         self._condition = threading.Condition()
         self._latest_color_message = None
         self._latest_color_revision = 0
+        self._preview_sink = None
         self._stop = threading.Event()
         self._spin_error = None
         # Existing Gemini drivers can publish SENSOR_DATA (BEST_EFFORT).
@@ -252,6 +253,8 @@ class OrbbecRosSource:
         self.ros_stamp_ns = lambda: self._buffer.last_stamps[0]
 
     def _receive_image(self, kind, message):
+        sink = None
+        revision = None
         with self._condition:
             self._buffer.push_image(kind, message)
             if kind == "color":
@@ -261,7 +264,20 @@ class OrbbecRosSource:
                 # starve the display path.
                 self._latest_color_message = message
                 self._latest_color_revision += 1
+                sink = self._preview_sink
+                revision = self._latest_color_revision
             self._condition.notify_all()
+        if sink is not None:
+            try:
+                rgb = decode_color(message, self._rectify)
+                sink(rgb, revision, stamp_ns(message) / 1_000_000)
+            except Exception as exc:
+                with self._condition:
+                    self._preview_sink = None
+                print(
+                    json.dumps({"event": "preview_sink_error", "reason": str(exc)}),
+                    flush=True,
+                )
 
     def _receive_info(self, kind, message):
         with self._condition:
@@ -343,6 +359,13 @@ class OrbbecRosSource:
         rgb = decode_color(color, self._rectify)
         return rgb, revision, stamp_ns(color) / 1_000_000
 
+    def attach_preview_sink(self, sink):
+        """Send decoded latest RGB frames from the ROS receiver thread."""
+        if sink is not None and not callable(sink):
+            raise TypeError("preview sink must be callable or None")
+        with self._condition:
+            self._preview_sink = sink
+
 
 @contextmanager
 def open_orbbec_ros(serial=None, namespace="/gemini"):
@@ -372,4 +395,5 @@ def open_orbbec_ros(serial=None, namespace="/gemini"):
             source.read_frame,
             source.ros_stamp_ns,
             source.read_latest_color,
+            source.attach_preview_sink,
         )

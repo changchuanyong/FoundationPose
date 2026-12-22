@@ -7,6 +7,7 @@ import threading
 import time
 
 import cv2
+import numpy as np
 
 
 @dataclass(frozen=True)
@@ -92,8 +93,12 @@ class _TkView:
     def show(self, rgb, *, caption=None, title=None):
         if title is not None:
             self.root.title(title)
-        self.photo = self._PhotoImage(self._Image.fromarray(rgb))
-        self.label.configure(image=self.photo)
+        image = self._Image.fromarray(rgb)
+        if self.photo is None:
+            self.photo = self._PhotoImage(image)
+            self.label.configure(image=self.photo)
+        else:
+            self.photo.paste(image)
         if caption is not None:
             self.label.configure(text=caption)
 
@@ -147,7 +152,18 @@ def _overlay_image(rgb, overlay):
     return overlay
 
 
-def _display(title, updates, stopped, stats, selection, names):
+def _display(
+    title,
+    updates,
+    stopped,
+    stats,
+    selection,
+    names,
+    shared_frame=None,
+    frame_lock=None,
+    frame_shape=None,
+    display_max_width=640,
+):
     view = _TkView(f"FoundationPose | {title}", waiting="Waiting for pose")
     view.bind_stop(stopped.set)
     if selection is not None:
@@ -177,6 +193,18 @@ def _display(title, updates, stopped, stats, selection, names):
                 continue
             if target != _read_selection(selection):
                 continue  # A queued frame belongs to the previous target.
+            if rgb is None and shared_frame is not None and frame_shape is not None:
+                with frame_lock:
+                    rgb = np.frombuffer(shared_frame, dtype=np.uint8).reshape(frame_shape).copy()
+            if rgb is None:
+                continue
+            if display_max_width and rgb.shape[1] > display_max_width:
+                scale = display_max_width / rgb.shape[1]
+                rgb = cv2.resize(
+                    rgb,
+                    (display_max_width, max(1, round(rgb.shape[0] * scale))),
+                    interpolation=cv2.INTER_AREA,
+                )
             view.show(rgb, caption=status)
             now = time.monotonic()
             if first is None:
@@ -191,16 +219,43 @@ def _display(title, updates, stopped, stats, selection, names):
 
 
 class GeminiPreview:
-    def __init__(self, title, *, names=(), initial_class=0):
+    def __init__(
+        self, title, *, names=(), initial_class=0, frame_shape=None, display_max_width=640
+    ):
         ctx = mp.get_context("spawn")  # Do not fork the initialized CUDA runtime.
         self.updates = ctx.Queue(maxsize=1)
         self.stop = ctx.Event()
         self.stats = ctx.Array("d", 2)
+        self.submitted = ctx.Value("q", 0)
+        self.queue_drops = ctx.Value("q", 0)
         self.selection = ctx.Array("q", [0, initial_class]) if names else None
+        self.display_max_width = display_max_width
+        if frame_shape is not None:
+            frame_shape = tuple(int(value) for value in frame_shape)
+            if len(frame_shape) != 3 or frame_shape[2] != 3 or min(frame_shape) <= 0:
+                raise ValueError(f"frame_shape must be HxWx3, got {frame_shape!r}")
+            self.frame_shape = frame_shape
+            self.frame_lock = ctx.Lock()
+            self.shared_frame = ctx.RawArray("B", int(np.prod(frame_shape)))
+        else:
+            self.frame_shape = None
+            self.frame_lock = None
+            self.shared_frame = None
         self.process = ctx.Process(
             target=_display,
             daemon=True,
-            args=(title, self.updates, self.stop, self.stats, self.selection, names),
+            args=(
+                title,
+                self.updates,
+                self.stop,
+                self.stats,
+                self.selection,
+                names,
+                self.shared_frame,
+                self.frame_lock,
+                self.frame_shape,
+                self.display_max_width,
+            ),
         )
         self.process.start()
         self.source = None
@@ -237,7 +292,17 @@ class GeminiPreview:
             return False
         image = _overlay_image(rgb, overlay)
         caption = _caption(status, source)
-        update = (target, caption, image)
+        with self.submitted.get_lock():
+            self.submitted.value += 1
+        if self.shared_frame is not None and tuple(image.shape) == self.frame_shape:
+            with self.frame_lock:
+                np.copyto(
+                    np.frombuffer(self.shared_frame, dtype=np.uint8).reshape(self.frame_shape),
+                    np.ascontiguousarray(image),
+                )
+            update = (target, caption, None)
+        else:
+            update = (target, caption, image)
         try:
             self.updates.put_nowait(update)
         except Full:
@@ -246,6 +311,8 @@ class GeminiPreview:
             # the camera indefinitely.
             try:
                 self.updates.get_nowait()
+                with self.queue_drops.get_lock():
+                    self.queue_drops.value += 1
             except Empty:
                 pass
             try:
@@ -257,10 +324,16 @@ class GeminiPreview:
     def measurements(self):
         with self.stats.get_lock():
             count, seconds = self.stats[:]
+        with self.submitted.get_lock():
+            submitted = self.submitted.value
+        with self.queue_drops.get_lock():
+            queue_drops = self.queue_drops.value
         return {
             "preview_frames": int(count),
             "preview_duration_s": seconds,
             "preview_fps": (count - 1) / seconds if seconds > 0 else None,
+            "preview_submitted": int(submitted),
+            "preview_queue_drops": int(queue_drops),
         }
 
     def close(self):
@@ -384,6 +457,54 @@ class CameraPreviewWorker:
             self._thread.join(timeout=timeout)
 
 
+class CameraPreviewSink:
+    """Publish camera frames from an existing receiver thread."""
+
+    def __init__(
+        self,
+        preview,
+        overlay_state=None,
+        *,
+        target_provider=None,
+        status_provider=None,
+        compose=None,
+    ):
+        self.preview = preview
+        self.overlay_state = overlay_state
+        self.target_provider = target_provider
+        self.status_provider = status_provider
+        self.compose = compose
+        self._revision = 0
+
+    def submit(self, rgb, revision, timestamp):
+        if revision <= self._revision or self.preview.closed:
+            return False
+        self._revision = revision
+        overlay = self.overlay_state.snapshot() if self.overlay_state is not None else None
+        target = (
+            self.target_provider()
+            if self.target_provider is not None
+            else getattr(overlay, "target", None) if overlay is not None else None
+        )
+        if overlay is not None and overlay.target != target:
+            overlay = None
+        status = (
+            self.status_provider(overlay)
+            if self.status_provider is not None
+            else getattr(overlay, "status", "") if overlay is not None else ""
+        )
+        if self.compose is not None:
+            rgb = self.compose(rgb, overlay)
+            overlay = None
+        return self.preview.present_camera(
+            rgb,
+            status,
+            source=(revision, timestamp),
+            target=target,
+            overlay=overlay,
+        )
+
+
 class PreviewWindow:
     """Show FoundationPose overlays on the Jetson desktop."""
 
@@ -405,11 +526,16 @@ class PreviewWindow:
         self.view.destroy()
 
 
-def make_preview(camera_name, *, show, spawned, names=(), initial_class=0):
+def make_preview(camera_name, *, show, spawned, names=(), initial_class=0, frame_shape=None):
     """Return (live_preview, preview); only the spawned view reports measurements."""
     if not show:
         return None, None
     if spawned:
-        view = GeminiPreview(camera_name, names=names, initial_class=initial_class)
+        view = GeminiPreview(
+            camera_name,
+            names=names,
+            initial_class=initial_class,
+            frame_shape=frame_shape,
+        )
         return view, view
     return None, PreviewWindow(camera_name)

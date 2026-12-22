@@ -26,6 +26,7 @@ class RGBDStream:
     read_frame: Callable[[], tuple[np.ndarray, np.ndarray, int, float]]
     ros_stamp_ns: Callable[[], int] | None = None
     latest_color: Callable[[int, float], tuple[np.ndarray, int, float] | None] | None = None
+    attach_preview_sink: Callable[[Callable], None] | None = None
 
 
 def rectify_maps(K, coefficients, size):

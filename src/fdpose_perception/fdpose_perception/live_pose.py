@@ -34,7 +34,7 @@ from fdpose_perception.tracking import (
 from fdpose_perception.parts import load_part, validate_engine
 from fdpose_perception.pipe_catalog import load_catalog, load_mesh_file, load_pipe_mesh
 from fdpose_perception.preview import (
-    CameraPreviewWorker,
+    CameraPreviewSink,
     PreviewOverlayState,
     make_preview,
 )
@@ -439,28 +439,54 @@ def write_summary(output, summary):
     print(json.dumps(summary, ensure_ascii=False), flush=True)
 
 
-def compose_latest_rgb(rgb, overlay):
-    """Draw the newest pose snapshot on the newest RGB frame.
+class LatestRgbPoseComposer:
+    """Cache the pose layer and composite it onto each newest RGB frame."""
 
-    The preview worker calls this function outside the FoundationPose tracking
-    loop.  The payload contains only copied CPU-side geometry and never invokes
-    pose registration or depth validation.
-    """
-    if overlay is None or not overlay.visible or not isinstance(overlay.payload, dict):
-        return rgb
-    payload = overlay.payload
-    try:
-        bgr = cv2.cvtColor(np.ascontiguousarray(rgb), cv2.COLOR_RGB2BGR)
+    def __init__(self):
+        self._payload = None
+        self._layer = None
+        self._mask = None
+
+    def _reset(self):
+        self._payload = None
+        self._layer = None
+        self._mask = None
+
+    def _rebuild(self, rgb, payload):
+        bgr = np.zeros_like(rgb)
         bgr = draw_pose(
             np.asarray(payload["K"], dtype=float),
-            bgr,
+            cv2.cvtColor(bgr, cv2.COLOR_RGB2BGR),
             np.asarray(payload["cad_pose"], dtype=float),
             np.asarray(payload["target_pose"], dtype=float),
             np.asarray(payload["mesh_bounds"], dtype=float),
         )
-        return cv2.cvtColor(bgr, cv2.COLOR_BGR2RGB)
-    except Exception:
-        return rgb
+        layer = cv2.cvtColor(bgr, cv2.COLOR_BGR2RGB)
+        self._payload = payload
+        self._layer = layer
+        self._mask = np.any(layer != 0, axis=2)
+
+    def __call__(self, rgb, overlay):
+        """Return the newest RGB with the most recent pose layer."""
+        if overlay is None or not overlay.visible or not isinstance(overlay.payload, dict):
+            self._reset()
+            return rgb
+        payload = overlay.payload
+        try:
+            if (
+                payload is not self._payload
+                or self._layer is None
+                or self._layer.shape != rgb.shape
+            ):
+                self._rebuild(rgb, payload)
+            if self._layer is None or self._mask is None:
+                return rgb
+            output = np.array(rgb, copy=True)
+            np.copyto(output, self._layer, where=self._mask[..., None])
+            return output
+        except Exception:
+            self._reset()
+            return rgb
 
 
 def parse_args(argv=None):
@@ -839,21 +865,26 @@ def main():
             spawned=True,
             names=tuple(t.name for t in args.pipe_targets),
             initial_class=args.class_id,
+            frame_shape=(
+                camera.metadata["rgb_resolution"][1],
+                camera.metadata["rgb_resolution"][0],
+                3,
+            ),
         )
         if preview:
             stack.callback(preview.close)
         overlay_state = PreviewOverlayState() if live_preview is not None else None
-        preview_worker = None
-        if live_preview is not None and camera.latest_color is not None:
-            preview_worker = CameraPreviewWorker(
-                camera,
+        preview_sink = None
+        if live_preview is not None and camera.attach_preview_sink is not None:
+            pose_composer = LatestRgbPoseComposer()
+            preview_sink = CameraPreviewSink(
                 live_preview,
                 overlay_state,
                 target_provider=live_preview.selected,
-                compose=compose_latest_rgb,
-                fps=30.0,
-            ).start()
-            stack.callback(preview_worker.close)
+                compose=pose_composer,
+            )
+            camera.attach_preview_sink(preview_sink.submit)
+            stack.callback(lambda: camera.attach_preview_sink(None))
         print(json.dumps(camera.metadata), flush=True)
         if args.output is not None:
             args.output.mkdir(parents=True, exist_ok=False)
